@@ -29,6 +29,8 @@ const failures = [];
 const check = (name, ok, info = "") => {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${info ? "  " + info : ""}`);
   if (!ok) failures.push(name);
+  // on GitHub, a note on the run's page too: its log needs a sign-in
+  if (!ok && process.env.GITHUB_ACTIONS) console.log(`::error title=test_web::${`${name}  ${info}`.replace(/%/g, "%25").replace(/\r?\n/g, "%0A").slice(0, 1500)}`);
 };
 
 // what the parts share in the page

@@ -59,8 +59,10 @@ export async function openApp({ dir = null, phone = false, defaultLimits = false
   await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
   let seq = 0;
   const pending = new Map();
+  let onLoad = null;
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
+    if (m.method === "Page.loadEventFired") onLoad?.();
     if (!m.id || !pending.has(m.id)) return;
     const { res, rej } = pending.get(m.id);
     pending.delete(m.id);
@@ -86,6 +88,9 @@ export async function openApp({ dir = null, phone = false, defaultLimits = false
     await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
   }
   if (defaultLimits) await send("Page.addScriptToEvaluateOnNewDocument", { source: DEFAULT_LIMITS });
+  // (on a busy machine the address answers well before the page is there to ask anything)
+  const loaded = new Promise((res, rej) => { onLoad = res; setTimeout(() => rej(new Error("the page did not load")), 60000).unref(); });
   await send("Page.navigate", { url: `http://127.0.0.1:${port}/${dir ? "" : "web/app/"}` });
+  await loaded;
   return { send, evaluate, close: () => { ws.close(); close(); } };
 }
