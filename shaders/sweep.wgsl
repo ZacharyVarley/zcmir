@@ -234,14 +234,24 @@ fn zero_lag(b: u32) -> u32 {
 }
 
 // gid.z = b. Score n·‖C‖² (global) or n·‖L_A⁻¹ C L_B⁻ᵀ‖² (exact) per shift → out_a[b·nn + t].
-// in_c: the candidates' poses (their window origins).
+// in_c: the candidates' poses (their window origins). One entry point per score family (`mode`
+// 0: SMI, by u.exact; 2: E4, 3: λmax, copula.wgsl), so a kernel compiles only its own.
 @compute @workgroup_size(256)
-fn combine_sweep(@builtin(global_invocation_id) gid2: vec3u, @builtin(num_workgroups) nwg: vec3u) {
-    let gid = vec3u(flat_index(gid2, nwg), 0u, gid2.z);
+fn combine_sweep(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+    combine_lag(flat_index(gid, nwg), gid.z, 0u);
+}
+@compute @workgroup_size(256)
+fn combine_sweep_e4(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+    combine_lag(flat_index(gid, nwg), gid.z, 2u);
+}
+@compute @workgroup_size(256)
+fn combine_sweep_lmax(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+    combine_lag(flat_index(gid, nwg), gid.z, 3u);
+}
+
+fn combine_lag(t: u32, b: u32, mode: u32) {
     let nn = u.nx * u.ny;
-    let t = gid.x;
     if (t >= nn) { return; }
-    let b = gid.z;
     let o = b * nn + t;
     let n = corr_at(b, 0u, t, nn);
     // the overlap floor: a fraction of the overlap where the candidate placed the image
@@ -249,12 +259,12 @@ fn combine_sweep(@builtin(global_invocation_id) gid2: vec3u, @builtin(num_workgr
     if (n < floor_n) { out_a[o] = 0.0; return; }
     let den = max(n, 1e-8);
     let nf = select(4u, 3u, u.p0 != 0u);
-    // u.exact: 0 global, 1 exact SMI, 2 E4, 3 λmax (copula.wgsl, n × MI).
-    if (u.exact >= 2u) {
+    // E4 and λmax (copula.wgsl): n × MI
+    if (mode != 0u) {
         var mm: array<f32, 45>;
-        let cnt = select(25u, 45u, u.exact == 3u);
+        let cnt = select(25u, 45u, mode == 3u);
         for (var k = 1u; k < cnt; k++) { mm[k] = corr_at(b, k, t, nn) / den; }
-        out_a[o] = n * copula_score(&mm, u.exact, u.ridge);
+        out_a[o] = n * copula_score(&mm, mode, u.ridge);
         return;
     }
     var ma: array<f32, 4>;

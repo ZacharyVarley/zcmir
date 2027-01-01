@@ -11,6 +11,11 @@
 //!    A readback costs a round trip (~3 ms in a browser), so schedules read rarely and batch.
 //!  * `write` is ordered with recorded work: during an open batch it goes through the storage
 //!    arena as a recorded copy (a plain queue write would land before the batch runs).
+//!  * Work is submitted in portions of at most PORTION dispatches. Systems reset a GPU that one
+//!    submission keeps busy for a couple of seconds, which a long schedule reaches on a slow
+//!    (integrated, phone) GPU; short ones also let the screen update in between. A submit may
+//!    therefore come after any dispatch, and changes no result: uniform and storage slots stay
+//!    valid across submits. Gated sessions submit only where their schedule says (pace).
 //!  * A dispatch over more than 65535 workgroups in a dimension is refused with an error that
 //!    names the kernel (wgpu-native would abort the process); 1-D kernels over pixels fold
 //!    into (x, y) (`flat`).
@@ -42,6 +47,10 @@ const UNIFORM_ARENA = 256 * 1024;
 /// maxComputeWorkgroupsPerDimension (the WebGPU default every adapter meets)
 pub const MAX_GROUPS = 65535;
 const STORAGE_ARENA = 1024 * 1024;
+
+/// Dispatches per submission, at most (a submit costs well under 0.1 ms). tests/test_api.py sets it to 1
+/// (zc_tune_portion): no result may depend on where the submits fall.
+pub var PORTION: u32 = 64;
 
 /// Gated recording: dispatch slots per gate session.
 pub const GATE_SLOTS = 4096;
@@ -93,11 +102,14 @@ pub const Gpu = struct {
     ustage: []align(16) u8,
     ubuf: u32,
     uoff: usize = 0,
+    /// slots below were uploaded by an earlier submit (they stay valid until the arena wraps)
+    ubase: usize = 0,
     ualign: usize,
     /// storage arena: small per-dispatch read-only data (pose matrices, lists)
     sstage: []align(16) u8,
     sbuf: u32,
     soff: usize = 0,
+    sbase: usize = 0,
     salign: usize,
     /// buffers released since the last submit (destroyed after it)
     retired: std.ArrayList(u32) = .empty,
@@ -111,6 +123,10 @@ pub const Gpu = struct {
     bad_pipe: bool = false,
     /// work recorded since the last submit (writes then go through the arena, in order)
     open: bool = false,
+    /// dispatches recorded since the last submit
+    recorded: u32 = 0,
+    /// between beginGate and endGate (paused or not)
+    in_session: bool = false,
     /// GPU traffic since the last countsTake (the browser adapter's zc.stats, natively)
     counts: Counts = .{},
     /// gated recording (beginGate … endGate)
@@ -170,7 +186,7 @@ pub const Gpu = struct {
 
     /// `b` with at least `bytes`; reallocated only when it must grow (contents not kept).
     pub fn ensure(self: *Gpu, b: *Buf, bytes: u64) void {
-        if (b.id != 0 and b.size >= bytes) return;
+        if (b.id != 0 and b.size >= bytes and !self.dev.broken(b.id)) return;
         self.release(b);
         b.* = self.storage(bytes);
     }
@@ -185,7 +201,7 @@ pub const Gpu = struct {
             self.submit();
             return self.dev.writeBuffer(b.id, offset, data);
         }
-        if (self.soff + need > self.sstage.len) self.submit();
+        self.storageRoom(need);
         const off = self.soff;
         @memcpy(self.sstage[off..][0..data.len], data);
         self.soff = std.mem.alignForward(usize, off + need, self.salign);
@@ -241,7 +257,7 @@ pub const Gpu = struct {
     /// A uniform slot holding `bytes`, bound at `slot`. Flushes the batch if the arena is full.
     pub fn uniform(self: *Gpu, slot: u32, bytes: []const u8) Bind {
         const need = std.mem.alignForward(usize, bytes.len, 16);
-        if (self.uoff + need > self.ustage.len) self.submit();
+        self.uniformRoom(need);
         const off = self.uoff;
         @memcpy(self.ustage[off..][0..bytes.len], bytes);
         @memset(self.ustage[off + bytes.len ..][0 .. need - bytes.len], 0);
@@ -249,11 +265,31 @@ pub const Gpu = struct {
         return .{ .slot = slot, .buf = self.ubuf, .offset = off, .size = need };
     }
 
+    /// Make room for `n` uniform slots of up to `bytes` each: a dispatch with more than one
+    /// uniform() must not have the arena wrap between them (the first slot would be written over).
+    pub fn reserveUniforms(self: *Gpu, n: usize, bytes: usize) void {
+        self.uniformRoom(n * std.mem.alignForward(usize, bytes, self.ualign));
+    }
+
+    /// Room for `need` bytes in an arena: past its end, submit and start over at the beginning.
+    fn uniformRoom(self: *Gpu, need: usize) void {
+        if (self.uoff + need <= self.ustage.len) return;
+        self.submit();
+        self.uoff = 0;
+        self.ubase = 0;
+    }
+    fn storageRoom(self: *Gpu, need: usize) void {
+        if (self.soff + need <= self.sstage.len) return;
+        self.submit();
+        self.soff = 0;
+        self.sbase = 0;
+    }
+
     /// Read-only data for one dispatch (e.g. a pose matrix), bound at `slot` from the storage
     /// arena: each call gets its own slot, so no buffer is needed per dispatch.
     pub fn stage(self: *Gpu, slot: u32, bytes: []const u8) Bind {
         const need = std.mem.alignForward(usize, @max(bytes.len, 16), 16);
-        if (self.soff + need > self.sstage.len) self.submit();
+        self.storageRoom(need);
         const off = self.soff;
         @memcpy(self.sstage[off..][0..bytes.len], bytes);
         @memset(self.sstage[off + bytes.len ..][0 .. need - bytes.len], 0);
@@ -275,7 +311,25 @@ pub const Gpu = struct {
     }
 
     pub fn dispatch(self: *Gpu, pipe: u32, x: u32, y: u32, z: u32, binds: []const Bind) void {
+        self.record(pipe, x, y, z, binds);
+        self.pace();
+    }
+
+    /// Submit once a portion is recorded, but never inside a gated session: a refresh fills the live
+    /// counts of the dispatches after it from a table that reaches the device with their submit, so
+    /// they belong in one submission (gclimb.zig submits between its iterations).
+    fn pace(self: *Gpu) void {
+        if (self.recorded >= PORTION and !self.in_session) self.submit();
+    }
+
+    /// Submit a heavy pass on its own, where that is allowed (see pace).
+    pub fn portion(self: *Gpu) void {
+        if (!self.in_session) self.submit();
+    }
+
+    fn record(self: *Gpu, pipe: u32, x: u32, y: u32, z: u32, binds: []const Bind) void {
         self.counts.dispatches += 1;
+        self.recorded += 1;
         if (pipe == NO_PIPE) {
             self.bad_pipe = true;
             return;
@@ -309,6 +363,7 @@ pub const Gpu = struct {
         self.ensure(&self.gate_live, GATE_SLOTS * 12);
         self.gate_counts.clearRetainingCapacity();
         self.gate = .{ .flag = flag, .flag_word = flag_word };
+        self.in_session = true;
     }
 
     /// Gate the dispatches recorded from now on also on the flag at word `word` of the gate's
@@ -324,8 +379,9 @@ pub const Gpu = struct {
         const pipe = self.pipeline("gpu/gate", GATE_WGSL, "main") catch return;
         const u = [4]u32{ GATE_SLOTS, gt.flag_word, 0, 0 };
         self.gate = null; // the refresh itself is not gated
+        defer self.pace();
         defer self.gate = gt;
-        self.dispatch(pipe, (GATE_SLOTS + 255) / 256, 1, 1, &.{ self.gate_base.at(0), gt.flag.at(1), self.gate_live.at(2), self.uniform(3, std.mem.asBytes(&u)) });
+        self.record(pipe, (GATE_SLOTS + 255) / 256, 1, 1, &.{ self.gate_base.at(0), gt.flag.at(1), self.gate_live.at(2), self.uniform(3, std.mem.asBytes(&u)) });
     }
 
     /// Record a dispatch outside the gate (direct) while gating: for kernels that read the gate's
@@ -333,13 +389,16 @@ pub const Gpu = struct {
     pub fn dispatchUngated(self: *Gpu, pipe: u32, x: u32, y: u32, z: u32, binds: []const Bind) void {
         const gt = self.gate;
         self.gate = null;
+        defer self.pace();
         defer self.gate = gt;
-        self.dispatch(pipe, x, y, z, binds);
+        self.record(pipe, x, y, z, binds);
     }
 
     /// Pause gating (the dispatches until resumeGate run whatever the flags say); returns the
     /// session for resumeGate.
     pub fn pauseGate(self: *Gpu) ?Gate {
+        // (a submit while paused would not upload the counts of the slots recorded so far)
+        self.gateFlush();
         const gt = self.gate;
         self.gate = null;
         return gt;
@@ -370,6 +429,7 @@ pub const Gpu = struct {
     pub fn endGate(self: *Gpu) void {
         self.gateFlush();
         self.gate = null;
+        self.in_session = false;
     }
 
     /// Time every dispatch on the GPU (native only; false when unavailable).
@@ -411,18 +471,23 @@ pub const Gpu = struct {
     pub fn submit(self: *Gpu) void {
         self.counts.submits += 1;
         self.gateFlush();
-        if (self.uoff > 0) {
-            self.dev.writeBuffer(self.ubuf, 0, self.ustage[0..self.uoff]);
-            self.uoff = 0;
-        }
-        if (self.soff > 0) {
-            self.dev.writeBuffer(self.sbuf, 0, self.sstage[0..self.soff]);
-            self.soff = 0;
-        }
+        if (self.uoff > self.ubase) self.dev.writeBuffer(self.ubuf, self.ubase, self.ustage[self.ubase..self.uoff]);
+        self.ubase = self.uoff;
+        if (self.soff > self.sbase) self.dev.writeBuffer(self.sbuf, self.sbase, self.sstage[self.sbase..self.soff]);
+        self.sbase = self.soff;
         self.dev.submit();
         self.open = false;
+        self.recorded = 0;
         for (self.retired.items) |id| self.dev.destroyBuffer(id);
         self.retired.clearRetainingCapacity();
+    }
+
+    /// Submit, and in the browser let the page run until the GPU has all but the last `ahead` of the
+    /// submissions made so: a long schedule that calls this can be stopped and followed, and does
+    /// not queue minutes of work on a slow GPU.
+    pub fn breathe(self: *Gpu, ahead: u32) void {
+        self.submit();
+        self.dev.breathe(ahead);
     }
 
     /// The counters since the last call, then zeroed.

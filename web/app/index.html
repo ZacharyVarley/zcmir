@@ -2,8 +2,11 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#151517">
+  <meta name="description" content="Register two images of different modalities on your GPU, in the browser. The images never leave your computer.">
   <title>zcmir · multimodal registration</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23d6b064' stroke-width='1.5'%3E%3Crect x='2.5' y='2.5' width='10' height='10' rx='1.5'/%3E%3Crect x='7.5' y='7.5' width='10' height='10' rx='1.5' fill='%23d6b064' fill-opacity='.3' transform='rotate(8 12.5 12.5)'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./css/app.css">
   <link rel="modulepreload" href="./zcmir/zcmir.js">
 </head>
@@ -15,25 +18,28 @@
     <symbol id="i-open" viewBox="0 0 16 16"><path d="M2.5 5.5V12a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V6.5a1 1 0 0 0-1-1H8L6.5 3.5h-3a1 1 0 0 0-1 1z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
     <symbol id="i-stop" viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx="1" fill="currentColor"/></symbol>
     <symbol id="i-check" viewBox="0 0 12 12"><path d="M2.5 6.3 5 8.7l4.5-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 16 16"><path d="M6 3 3 6l3 3M3.3 6H9a3.5 3.5 0 0 1 0 7H6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-x" viewBox="0 0 12 12"><path d="m3 3 6 6m0-6L3 9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
     <symbol id="i-logo" viewBox="0 0 20 20"><rect x="2.5" y="2.5" width="10" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="7.5" y="7.5" width="10" height="10" rx="1.5" fill="currentColor" fill-opacity=".28" stroke="currentColor" stroke-width="1.5" transform="rotate(8 12.5 12.5)"/></symbol>
   </svg>
 
-  <div class="app" id="app" data-dock="kp" data-group="homography" data-ffd="off" data-images="0" data-mode="pair" data-thumbs="on">
+  <div class="app" id="app" data-dock="kp" data-group="homography" data-ffd="off" data-images="0" data-mode="pair" data-thumbs="on" data-panel="steps">
 
     <div class="stagewrap">
       <main class="work">
         <button type="button" class="rail-revive" id="btn-rail-show">inspector</button>
         <section class="stage-view" id="view-main">
           <div class="side" id="side">
-            <div class="side-tabs" id="dock-bar" role="tablist" aria-label="side views">
-              <button type="button" class="dock-tab" data-dock="kp" aria-pressed="true" title="Moving and fixed images with keypoints and matches (1)">Keypoints</button>
-              <button type="button" class="dock-tab" data-dock="map" aria-pressed="false" title="Shift and rotation × scale maps around the current pose (2)">Maps</button>
-              <button type="button" class="dock-tab" data-dock="score" aria-pressed="false" title="Score history and the recorded poses (3)">Score</button>
-              <button type="button" class="dock-tab stack-only" data-dock="stack" aria-pressed="false" title="Every slice of the stack: score, change from the previous slice, and how it was registered (5)">Slices</button>
-              <button type="button" class="dock-tab" data-dock="pop" aria-pressed="false" title="The last brute-force run: its landscape and candidate poses (4)">Brute force</button>
+            <div class="side-tabs" id="dock-bar" role="tablist" aria-label="views">
+              <button type="button" class="dock-tab narrow-only" id="tab-steps" role="tab" aria-selected="true" aria-controls="rail-body" title="The images, the model and every step's settings">Steps</button>
+              <button type="button" class="dock-tab" id="tab-kp" data-dock="kp" role="tab" aria-selected="true" aria-controls="dock-kp" title="Moving and fixed images with keypoints and matches (1)">Keypoints</button>
+              <button type="button" class="dock-tab" id="tab-map" data-dock="map" role="tab" aria-selected="false" aria-controls="dock-map" title="Shift and rotation × scale maps around the current pose (2)">Maps</button>
+              <button type="button" class="dock-tab" id="tab-score" data-dock="score" role="tab" aria-selected="false" aria-controls="dock-score" title="Score history and the recorded poses (3)">Score</button>
+              <button type="button" class="dock-tab stack-only" id="tab-stack" data-dock="stack" role="tab" aria-selected="false" aria-controls="dock-stack" title="Every slice of the stack: score, change from the previous slice, and how it was registered (5)">Slices</button>
+              <button type="button" class="dock-tab" id="tab-pop" data-dock="pop" role="tab" aria-selected="false" aria-controls="dock-pop" title="The last brute-force run: its landscape and candidate poses (4)">Brute force</button>
             </div>
             <div class="dock" id="dock">
-              <div class="dock-pane" id="dock-kp">
+              <div class="dock-pane" id="dock-kp" role="tabpanel" aria-labelledby="tab-kp">
                 <div class="pane-bar tools" id="kp-tools">
                   <label class="inline" title="Which keypoints to draw">show
                     <select id="kp-show">
@@ -85,7 +91,7 @@
                   </div>
                 </div>
               </div>
-              <div class="dock-pane" id="dock-map" hidden>
+              <div class="dock-pane" id="dock-map" role="tabpanel" aria-labelledby="tab-map" hidden>
                 <div class="map-stack duo" id="map-stack">
                   <div class="pane-bar tools map-tools" id="map-tools">
                     <div class="tools-row">
@@ -143,10 +149,10 @@
                   </section>
                 </div>
               </div>
-              <div class="dock-pane" id="dock-score" hidden>
+              <div class="dock-pane" id="dock-score" role="tabpanel" aria-labelledby="tab-score" hidden>
                 <div class="flexpane" id="pane-flex">
                   <div class="pane-bar">
-                    <span class="ttl" title="Score versus step, one axis. Symmetric score adds the inverse SMI. A climb point is added only when it beats the best so far.">score history</span>
+                    <span class="ttl" title="The score after each step: blue, the moving image warped onto the fixed one; orange, the other way round (symmetric score). A step is recorded only when it beats the best so far.">score history</span>
                     <span class="meta" id="flex-meta">click a sample to restore that pose</span>
                     <button class="ghost tight" id="btn-flex-reset" type="button" title="Fit the full score history (also double-click the plot)">fit</button>
                   </div>
@@ -160,7 +166,7 @@
                   <ol class="rows" id="trail-list"></ol>
                 </div>
               </div>
-              <div class="dock-pane" id="dock-stack" hidden>
+              <div class="dock-pane" id="dock-stack" role="tabpanel" aria-labelledby="tab-stack" hidden>
                 <div class="side-list" id="slice-box">
                   <div class="pane-bar">
                     <span class="ttl" title="Click a row to open that slice pair">slices</span>
@@ -169,7 +175,7 @@
                   <ol class="rows slices" id="slice-list"></ol>
                 </div>
               </div>
-              <div class="dock-pane" id="dock-pop" hidden>
+              <div class="dock-pane" id="dock-pop" role="tabpanel" aria-labelledby="tab-pop" hidden>
                 <section class="pane" id="pane-tile-dest" hidden>
                   <div class="pane-bar">
                     <span class="ttl">dest tiles</span>
@@ -206,13 +212,19 @@
             <section class="pane drop" id="pane-reg">
               <div class="pane-bar tools">
                 <span class="ttl">overlay</span>
-                <select id="reg-mode" title="How the two images are shown together">
-                  <option value="soft" selected>soft fade</option>
-                  <option value="flicker">flicker</option>
-                  <option value="blend">blend</option>
-                  <option value="checker">checkerboard</option>
-                  <option value="warp">moving only (warped)</option>
-                  <option value="fixed">fixed only</option>
+                <select id="reg-mode" title="How the two images are shown (V: the next way · O / M / F: both, moving, fixed). Swipe: drag the divider. Green / magenta: moving green, fixed magenta, gray where they agree." aria-label="how the two images are shown">
+                  <optgroup label="Both images">
+                    <option value="soft" selected>soft fade</option>
+                    <option value="swipe">swipe</option>
+                    <option value="color">green / magenta</option>
+                    <option value="checker">checkerboard</option>
+                    <option value="flicker">flicker</option>
+                    <option value="blend">blend</option>
+                  </optgroup>
+                  <optgroup label="One image">
+                    <option value="warp">moving (warped)</option>
+                    <option value="fixed">fixed</option>
+                  </optgroup>
                 </select>
                 <span class="head-ctrls">
                   <input type="number" id="flick-ms" value="2000" min="40" max="8000" step="20" title="Soft fade and flicker period (ms)">
@@ -224,13 +236,13 @@
                 <label class="toggle" title="When on, drag / wheel / keys edit the pose (? lists the keys). When off, they zoom and pan the overlay."><input type="checkbox" id="tweak"><span>edit pose</span></label>
                 <button class="ghost" id="btn-swap" type="button" title="Swap moving and fixed. The homography inverts, and a B-spline follows as its adjoint.">swap</button>
                 <details class="more view-menu">
-                  <summary title="Overlay view options">view</summary>
+                  <summary title="Overlay view options">view<svg class="down"><use href="#i-chev"/></svg></summary>
                   <div class="more-pop form">
                     <label class="check" id="zoom-ov-lab" title="Fit the overlay to the overlap region."><input type="checkbox" id="zoom-ov"> zoom to the overlap</label>
                     <label class="check" title="Show the inverse warp in this pane: the fixed image warped onto the moving image."><input type="checkbox" id="inverse"> inverse warp</label>
                     <div class="menu-row">
-                      <button class="ghost" id="btn-h-toggle" type="button" aria-pressed="false" title="Show the 3×3 homography on the overlay">show H</button>
-                      <label class="check tight" title="8 decimal places on the homography"><input type="checkbox" id="h-digits" checked> 8 decimals</label>
+                      <label class="check" title="Show the 3×3 matrix on the overlay"><input type="checkbox" id="h-show"> matrix</label>
+                      <label class="check tight" title="8 decimal places in the matrix, else 4"><input type="checkbox" id="h-digits" checked> 8 decimals</label>
                     </div>
                     <div class="spline-only menu-group">
                       <span class="menu-cap">B-spline</span>
@@ -256,15 +268,22 @@
                 <canvas id="cv-reg" tabindex="0"></canvas>
                 <div id="handle-tip" class="handle-tip" hidden></div>
                 <pre class="hpanel" id="Htxt" hidden></pre>
+                <div class="preview-bar" id="preview-bar" hidden>
+                  <div class="preview-text"><b id="preview-label"></b><span id="preview-score"></span></div>
+                  <button type="button" class="apply" id="btn-preview-apply" title="Make this the pose (Enter, or double-click the map)">Apply</button>
+                  <button type="button" id="btn-preview-cancel" title="Back to the current pose (Esc, or right-click the map)">Cancel</button>
+                </div>
+                <div class="notices" id="notices" role="status" aria-live="polite"></div>
                 <div class="welcome" id="empty-state">
                   <svg class="welcome-logo"><use href="#i-logo"/></svg>
-                  <h1>Register two images</h1>
-                  <p>Drop a <b>moving</b> and a <b>fixed</b> image here: two files at once, moving first. Any modalities, any formats the browser reads.</p>
+                  <h1 id="welcome-title">Register two images</h1>
+                  <p id="welcome-text">Open a <b>moving</b> and a <b>fixed</b> image of the same region, drop both here (moving first), or paste them. TIFF (8 to 32-bit), PNG, JPEG and WebP, in any modalities.</p>
                   <div class="welcome-actions">
                     <button type="button" id="btn-empty-left"><svg><use href="#i-open"/></svg>open moving</button>
                     <button type="button" id="btn-empty-right"><svg><use href="#i-open"/></svg>open fixed</button>
                   </div>
-                  <p class="fine">Everything runs on your GPU in this browser tab; the images never leave this computer.</p>
+                  <button type="button" class="ghost" id="btn-empty-example">or try an example pair</button>
+                  <p class="fine">Everything runs on your GPU in this browser tab; the images never leave this device.</p>
                 </div>
               </div>
             </section>
@@ -306,13 +325,13 @@
           <span class="brand"><svg class="logo"><use href="#i-logo"/></svg><span class="name">zcmir</span></span>
           <span class="grow"></span>
           <select id="preset" title="Load an example pair (sources and licenses: presets/ATTRIBUTION.md)"><option value="">Examples…</option></select>
-          <button type="button" class="ghost" id="btn-undo" title="Undo the last pose change (Ctrl+Z)">undo</button>
+          <button type="button" class="icon" id="btn-undo" title="Undo the last pose change (Ctrl+Z)" aria-label="Undo" disabled><svg><use href="#i-undo"/></svg></button>
+          <button type="button" class="icon redo" id="btn-redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled><svg><use href="#i-undo"/></svg></button>
           <details class="more">
             <summary title="More" aria-label="More"><svg><use href="#i-dots"/></svg></summary>
             <div class="more-pop">
-              <button type="button" id="btn-export-warp" title="Download an Insight .tfm plus an NRRD displacement field.">Export warp…</button>
               <button type="button" id="btn-log" aria-pressed="false" title="Toggle log (L)">Show log</button>
-              <button type="button" id="btn-keys" title="Keyboard and mouse (?)">Keys and mouse</button>
+              <button type="button" id="btn-keys" title="Keys, mouse and touch (?)">Keys, mouse and touch</button>
               <button type="button" id="btn-rail" aria-pressed="false" title="Hide the inspector">Hide inspector</button>
               <div class="more-group">
                 <span class="menu-cap">Advanced</span>
@@ -323,6 +342,7 @@
           </details>
         </header>
 
+        <div class="rail-body" id="rail-body">
         <div class="mode-row">
           <div class="seg" id="mode-seg">
             <label title="Register one moving image to one fixed image"><input type="radio" name="mode" value="pair" checked><span>Pair</span></label>
@@ -334,12 +354,12 @@
           <div class="file">
             <span class="role">moving</span>
             <span class="fname" id="stack-name-left">no stack</span>
-            <button type="button" class="icon" id="btn-stack-left" title="Open the moving stack: several images, ordered by file name"><svg><use href="#i-open"/></svg></button>
+            <button type="button" class="icon" id="btn-stack-left" title="Open the moving stack: several images (ordered by file name), or one multi-page TIFF"><svg><use href="#i-open"/></svg></button>
           </div>
           <div class="file">
             <span class="role">fixed</span>
             <span class="fname" id="stack-name-right">no stack</span>
-            <button type="button" class="icon" id="btn-stack-right" title="Open the fixed stack: several images, ordered by file name"><svg><use href="#i-open"/></svg></button>
+            <button type="button" class="icon" id="btn-stack-right" title="Open the fixed stack: several images (ordered by file name), or one multi-page TIFF"><svg><use href="#i-open"/></svg></button>
           </div>
         </section>
 
@@ -373,6 +393,31 @@
           <button class="stop" id="btn-stop" type="button" disabled hidden title="Stop the running step (Esc)"><svg><use href="#i-stop"/></svg><span>Stop</span><span class="busy-msg" id="busy-msg"></span></button>
         </div>
 
+        <section class="result" id="result" aria-label="Result">
+          <div class="result-head">
+            <b>Result</b><span class="verdict" id="res-verdict"></span><span class="grow"></span>
+            <button type="button" class="ghost tight" id="btn-copy-h" title="Copy the 3×3 matrix (moving → fixed, 1-based pixel centres)">copy matrix</button>
+            <details class="more">
+              <summary title="Save the registered image or the transform">export<svg class="down"><use href="#i-chev"/></svg></summary>
+              <div class="more-pop">
+                <span class="menu-cap">Registered image</span>
+                <button type="button" id="btn-export-png" title="The moving image resampled into the fixed frame (its original pixels, not the preprocessed ones), transparent where it does not reach">PNG</button>
+                <button type="button" id="btn-export-tif" title="The same as an uncompressed 8-bit TIFF, black where the moving image does not reach">TIFF</button>
+                <hr>
+                <span class="menu-cap">Transform</span>
+                <button type="button" id="btn-export-json" title="The 3×3 matrix (moving → fixed, 1-based pixel centres), the score, and the B-spline's coefficients">Matrix and spline, JSON</button>
+                <button type="button" id="btn-export-warp" title="An NRRD displacement field and, for an affine or a B-spline, an Insight .tfm (ITK, SimpleITK, 3D Slicer)">Displacement field and .tfm</button>
+              </div>
+            </details>
+          </div>
+          <dl class="result-pose" id="sum-h">
+            <div><dt>scale</dt><dd id="res-scale"></dd></div>
+            <div><dt>rotation</dt><dd id="res-rot"></dd></div>
+            <div title="How far the moving image's centre moves, in fixed-image pixels (right, down)"><dt>centre moves</dt><dd id="res-move"></dd></div>
+          </dl>
+          <p class="result-note" id="res-note"></p>
+        </section>
+
         <div class="steps" id="steps">
 
           <section class="card stack-only" data-card="stack">
@@ -396,7 +441,7 @@
                 <div><label title="Fresh keypoints for a slice whose refined score falls more than this far below the previous slice's. The better of the two poses is kept.">its score drops by <span class="u">%</span></label><input type="number" id="stack-drop" value="15" min="0" max="100" step="1"></div>
                 <div><label title="Fresh keypoints for a slice whose moving-image corners land this far from the previous slice's (fixed pixels). Empty: automatic, 4× the stack's median (at least 2 px). The same threshold flags slices that are off the trend of their neighbours.">its pose jumps by <span class="u">px</span></label><input type="number" id="stack-jump" value="" placeholder="auto" min="0" max="10000" step="0.5"></div>
               </div>
-              <label class="check" title="After the forward pass, refine each slice again from the next slice's pose (last to first) and keep whichever scores higher. Fixes a first slice whose keypoint pose was slightly off; costs one more refine per slice."><input type="checkbox" id="stack-polish"> polish backward <span class="note">each slice again from the next one's pose</span></label>
+              <label class="check" title="After the forward pass, refine each slice again from the next slice's pose (last to first) and keep whichever scores higher. Fixes a first slice whose keypoint pose was slightly off; costs one more refine per slice."><input type="checkbox" id="stack-polish"> polish backward <span class="note">from the next slice's pose</span></label>
               <p class="hint">The first slice always starts from keypoints. Each slice is refined with the model above (and the B-spline when it is on); the Detect, Match and Refine settings apply to every slice.</p>
               <h3 class="cap">This slice</h3>
               <div class="btns">
@@ -459,6 +504,19 @@
               <button class="go" id="btn-run" type="button" title="Detect keypoints on both images (D)"><svg><use href="#i-play"/></svg></button>
             </div>
             <div class="card-body" hidden>
+              <div class="fields"><div class="span2">
+                <label title="The longest side, in pixels, that Detect and Match work at. A larger image is reduced to it first, which is much faster. Refine always uses the full images, and keypoints and poses are in their pixels. Auto starts at 1024 or less (an image much larger than the other comes down towards it) and goes finer, to 2048, only while too few keypoints agree.">working size</label>
+                <select id="work-size">
+                  <option value="0" selected>auto</option>
+                  <option value="512">512 px</option>
+                  <option value="768">768 px</option>
+                  <option value="1024">1024 px</option>
+                  <option value="1536">1536 px</option>
+                  <option value="2048">2048 px</option>
+                  <option value="3072">3072 px</option>
+                  <option value="65536">full size</option>
+                </select>
+              </div></div>
               <div class="seg" id="detector-seg">
                 <label title="Phase-congruency corners, Log-Gabor ring descriptor, POS guided re-matching (Hou, Liu &amp; Zhang 2024)"><input type="radio" name="detector" value="pos" checked><span>POS-GIFT</span></label>
                 <label title="Steerable-filter FAST corners on a scale pyramid (Fan et al. 2024)"><input type="radio" name="detector" value="gls"><span>GLS-MIFT</span></label>
@@ -510,6 +568,10 @@
                 </label>
               </div>
               <div class="detect" id="match"></div>
+              <details class="fold" id="match-limits-fold">
+                <summary title="What a fitted pose may do to the moving image. A fit beyond these limits is set aside.">Pose limits</summary>
+                <div class="detect" id="match-limits"></div>
+              </details>
               <div id="gls-match-opts2">
                 <label class="check" title="Match every scale with every scale. Keep a level pair only when its own affine agrees, then fit one model."><input type="checkbox" id="opt-octave" checked> per octave</label>
                 <label class="check" id="mutual-lab" title="Drop a match unless it is also the nearest neighbor in the other direction."><input type="checkbox" id="mutual"> mutual nearest neighbor</label>
@@ -518,6 +580,10 @@
                 <label class="check" title="After the robust fit: describe the keypoints again at its rotation and scale, match each near where the fit sends it, and fit the model to the matches that agree. The fit with the higher score is kept."><input type="checkbox" id="pg-pos" checked> POS re-matching</label>
                 <div class="detect" id="pg-match"></div>
               </div>
+              <details class="fold">
+                <summary title="The robust fit's random search">Advanced</summary>
+                <div class="detect" id="match-adv"></div>
+              </details>
               <div class="btns">
                 <button id="btn-refit" type="button" title="The least-squares model (affine or homography) through the matching step's inliers becomes the pose. The inliers stay the matching step's, so a second press changes nothing. A fit outside the pose limits is not applied.">refit from inliers</button>
               </div>
@@ -536,7 +602,6 @@
               </button>
               <button class="go" id="btn-grad" type="button" title="Refine: gradient ascent of the score over the affine / homography from the current pose (G). With + B-spline, the pose and the spline take the same step."><svg><use href="#i-play"/></svg></button>
             </div>
-            <div class="card-pose" id="sum-h" title="The current pose: scale, rotation, determinant, translation, perspective"></div>
             <div class="card-body" hidden>
               <h3 class="cap">Score</h3>
               <div class="fields">
@@ -606,7 +671,6 @@
                 <button id="btn-ident" title="Reset the pose to the identity">identity</button>
                 <button id="btn-bake" title="Fold the current tangent step into the homography">bake step</button>
                 <button id="btn-reset-tan" title="Zero the tangent step">zero step</button>
-                <button id="btn-copy-h" type="button" title="Copy the 3×3 homography">copy H</button>
               </div>
               <p class="hint" id="keys-hint"></p>
             </div>
@@ -629,7 +693,7 @@
                 <label title="Random seeds around the current pose, each climbed on its own"><input type="radio" name="search-mode" value="cloud"><span>Local cloud</span></label>
               </div>
               <div id="search-sweep">
-                <p class="hint">Every rotation × scale of the moving image is scored at every translation on a coarse canvas. The best separated peaks climb with batched Gauss–Newton at full resolution; the current pose is kept unless something scores higher.</p>
+                <p class="hint">Every rotation × scale of the moving image is scored at every translation on a coarse canvas. The best separated peaks climb with batched Gauss–Newton at full resolution and the winner is refined; the current pose is kept unless something scores higher.</p>
                 <div class="fields">
                   <div><label title="Rotation samples. Over the full circle they are spaced evenly (4° at 90); over a partial range they include both ends.">rotations</label><input type="number" id="sw-nth" value="90" min="1" max="720" step="1"></div>
                   <div><label title="How the rotation range is given: a half-range about 0°, or from one angle to another. A from–to range may run through ±180° (150 to −150 covers 60° about 180°).">rotation range</label>
@@ -709,6 +773,7 @@
           </section>
 
         </div>
+        </div>
       </aside>
     </div>
 
@@ -719,16 +784,20 @@
       <span class="grow"></span>
       <span id="busy" hidden></span>
       <button id="btn-cancel" class="stop" hidden title="Cancel the current job (Esc)">cancel</button>
-      <span id="status-extra"></span>
       <b id="h-summary" hidden></b>
     </footer>
     <div class="log" id="log"></div>
   </div>
 
-  <input type="file" id="file-left" accept="image/*" hidden>
-  <input type="file" id="file-right" accept="image/*" hidden>
-  <input type="file" id="file-stack-left" accept="image/*" multiple hidden>
-  <input type="file" id="file-stack-right" accept="image/*" multiple hidden>
+  <dialog class="help" id="help" aria-labelledby="help-title">
+    <header><h2 id="help-title">Keys, mouse and touch</h2><button type="button" class="icon" id="btn-help-close" aria-label="Close"><svg><use href="#i-x"/></svg></button></header>
+    <div class="help-body" id="help-body"></div>
+  </dialog>
+
+  <input type="file" id="file-left" accept="image/*,.tif,.tiff" hidden>
+  <input type="file" id="file-right" accept="image/*,.tif,.tiff" hidden>
+  <input type="file" id="file-stack-left" accept="image/*,.tif,.tiff" multiple hidden>
+  <input type="file" id="file-stack-right" accept="image/*,.tif,.tiff" multiple hidden>
 
   <script>
     document.getElementById("adapter").textContent = "html";

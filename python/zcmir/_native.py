@@ -50,6 +50,10 @@ class MatchResult(ctypes.Structure):
     ]
 
 
+class Consensus(ctypes.Structure):
+    _fields_ = [("agree", U32), ("of", U32), ("weak", U32)]
+
+
 class SearchResult(ctypes.Structure):
     _fields_ = [("H", Mat), ("score", F64), ("prev", F64), ("improved", U32), ("count_a", U32), ("count_b", U32), ("_pad", U32)]
 
@@ -101,6 +105,8 @@ _SIGS = {
     "zc_profile": ([P, U32], I32),
     "zc_bench_moments": ([P, U32, U32], I32),
     "zc_tune_parts": ([U32, U32, U32, U32], None),
+    "zc_tune_portion": ([U32], None),
+    "zc_bench_fft2": ([P, U32, U32, U32, U32, f64p], I32),
     "zc_gpu_counts": ([P, u32p], None),
     "zc_profile_report": ([P, ctypes.c_char_p, SZ], SZ),
     "zc_swap": ([P], None),
@@ -113,6 +119,7 @@ _SIGS = {
     "zc_keypoints": ([P, U32, f32p, SZ], I32),
     "zc_keypoint_frames": ([P, U32, f32p, SZ], I32),
     "zc_matches": ([P, u32p, SZ], I32),
+    "zc_consensus": ([P, ctypes.POINTER(Consensus)], I32),
     "zc_set_ffd": ([P, f32p, SZ], I32),
     "zc_get_ffd": ([P, f32p, SZ], SZ),
     "zc_set_pose": ([P, f64p], None),

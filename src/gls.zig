@@ -73,6 +73,15 @@ pub const KpFrame = extern struct { angle: f32, radius: f32 };
 
 pub const Structure = struct { n_sigma: u32 = 4, n_angle: u32 = 6, n_r: u32 = 3 };
 
+/// The most steerable-filter scales whose kernels fit a device's workgroup memory: mag_hist, the
+/// largest, keeps a 34² tile, 34 × 8 × 2 half-filtered values and 27 weights per scale, and a
+/// 256-bin histogram. WebGPU's default 16 KB holds 4 scales, 32 KB the 5 a user may ask for.
+pub fn maxSigma(workgroup_storage: u32) u32 {
+    const fixed = (34 * 34 + 256) * 4;
+    const per_scale = (34 * 8 * 2 + 27) * 4;
+    return std.math.clamp((workgroup_storage -| fixed) / per_scale, 2, 5);
+}
+
 pub const Scratch = struct { a: Buf, b: Buf, tmp: Buf, fmap: Buf, sr: Buf, scores: Buf };
 
 pub const MatchOptions = struct {
@@ -350,6 +359,14 @@ pub const Gls = struct {
         };
         try self.scratch.put(self.g.gpa, key, s);
         return s;
+    }
+
+    /// Release the per-size scratch images (made again when used). Without this, a session that sees
+    /// images of many sizes would keep a set for each.
+    pub fn dropScratch(self: *Gls) void {
+        var it = self.scratch.valueIterator();
+        while (it.next()) |sc| inline for (.{ "a", "b", "tmp", "fmap", "sr", "scores" }) |f| self.g.release(&@field(sc, f));
+        self.scratch.clearRetainingCapacity();
     }
 
     pub fn readU32(self: *Gls, src: Buf, n: usize) ![]u32 {

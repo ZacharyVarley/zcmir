@@ -133,6 +133,50 @@ pub const Flags = struct {
     pub const calibrated: u32 = 2;
 };
 
+/// A side's image as Detect and Match see it: the work image, or a reduced copy.
+const Working = struct {
+    buf: Buf = .{},
+    w: u32 = 0,
+    h: u32 = 0,
+    /// full pixels per working pixel, along x and y
+    fx: f64 = 1,
+    fy: f64 = 1,
+    /// the reduced copy's buffer, kept between uses
+    own: Buf = .{},
+
+    fn reduced(self: Working) bool {
+        return self.fx != 1 or self.fy != 1;
+    }
+    /// One working pixel in full pixels.
+    fn scale(self: Working) f64 {
+        return @sqrt(self.fx * self.fy);
+    }
+    /// Working pixel coordinates → full ones (1-based pixel centres; the images' edges coincide).
+    fn toFull(self: Working) lie.Mat3 {
+        return .{ self.fx, 0, 0.5 - 0.5 * self.fx, 0, self.fy, 0.5 - 0.5 * self.fy, 0, 0, 1 };
+    }
+};
+
+/// The automatic working size starts at twice the smaller image's longest side, within these bounds,
+/// and doubles up to AUTO_MOST while too few keypoints agree (Engine.match). Two large images register
+/// as well from 1024 pixels as from all of them, Refine doing the rest. When the sizes differ much, no
+/// one size is right: if the small image shows the whole of the large one, their pixels match when
+/// the large one comes down to it; if it shows a part, when it does not.
+const AUTO_LEAST = 192;
+const AUTO_START = 1024;
+const AUTO_MOST = 2048;
+
+/// Engine.consensus
+pub const Consensus = extern struct { agree: u32 = 0, of: u32 = 0, weak: u32 = 0 };
+/// Engine.pairData
+pub const PairData = extern struct {
+    n1: u32,
+    n2: u32,
+    cons: Consensus = .{},
+    /// the inlier distance in full fixed pixels (settings.inlier_px is in working ones)
+    inlier_px: f32 = 0,
+};
+
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     dev: *gpu_mod.Backend.Device,
@@ -150,6 +194,15 @@ pub const Engine = struct {
     sides: [2]Side = .{ .{}, .{} },
     feats: [2]smi_mod.Features = .{ .{}, .{} },
     kp_n: [2]u32 = .{ 0, 0 },
+    /// detect() has run on the images as they are (it may have found nothing)
+    detected: bool = false,
+    /// the images the keypoint steps worked on (reduce)
+    work: [2]Working = .{ .{}, .{} },
+    last_sizes: [2][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 } },
+    /// the automatic working size's present cap (work_size 0)
+    auto_size: f64 = AUTO_START,
+    /// the last match's fit (consensus)
+    H_match: lie.Mat3 = lie.identity,
     levels: [2]std.ArrayList(gls_mod.Level) = .{ .empty, .empty },
     matched: bool = false,
     /// POS-GIFT: the module (created on first use), its detection record, whether the last match was its
@@ -192,6 +245,7 @@ pub const Engine = struct {
         for (0..2) |s| {
             self.feats[s].deinit(&self.g);
             self.releaseSide(s);
+            self.g.release(&self.work[s].own);
             self.levels[s].deinit(self.gpa);
         }
         self.dropPosGift();
@@ -334,6 +388,8 @@ pub const Engine = struct {
         sd.baked = if (sd.preprocess) self.bakeKey() else null;
         self.smi.prepare(sd.work32, sd.w, sd.h, &self.feats[s], self.set.family() != .smi);
         self.kp_n[s] = 0;
+        self.detected = false;
+        for (&self.work) |*wk| wk.* = .{ .own = wk.own };  // (made anew by detect)
         self.matched = false;
         self.dropPosGift();
         if (self.hasImages()) self.smi.pairArea(&self.feats[0], &self.feats[1]);
@@ -350,6 +406,7 @@ pub const Engine = struct {
     /// GLS-MIFT keypoints and descriptors); POS-GIFT detections and matches are dropped.
     pub fn swap(self: *Engine) void {
         std.mem.swap(Side, &self.sides[0], &self.sides[1]);
+        std.mem.swap(Working, &self.work[0], &self.work[1]);
         std.mem.swap(smi_mod.Features, &self.feats[0], &self.feats[1]);
         std.mem.swap(u32, &self.kp_n[0], &self.kp_n[1]);
         std.mem.swap(std.ArrayList(gls_mod.Level), &self.levels[0], &self.levels[1]);
@@ -359,7 +416,10 @@ pub const Engine = struct {
         std.mem.swap(Buf, &gl.desq, &gl.desq_b);
         std.mem.swap(Buf, &gl.dsc, &gl.dsc_b);
         std.mem.swap(Buf, &gl.kdir, &gl.kdir_b);
-        if (self.pg_det != null) self.kp_n = .{ 0, 0 };
+        if (self.pg_det != null) {
+            self.kp_n = .{ 0, 0 };
+            self.detected = false;
+        }
         self.dropPosGift();
         self.matched = false;
         self.rs_center = null;
@@ -417,10 +477,17 @@ pub const Engine = struct {
         try self.bake(side);
     }
 
+    /// Refuse an image whose largest buffer (the premultiplied feature stack, 20 bytes a pixel) the
+    /// device cannot bind, before any of them is made.
+    fn fits(self: *const Engine, w: u32, h: u32) !void {
+        if (@as(u64, w) * h * 20 > @min(self.g.lim.max_storage_binding, self.g.lim.max_buffer)) return error.ImageTooLarge;
+    }
+
     /// An RGBA8 image (w·h·4 bytes) as the moving (0) or fixed (1) image, preprocessed per the
     /// settings (CLAHE, band pass, invert) as the app does.
     pub fn setImageRgba(self: *Engine, side: usize, rgba: []const u8, w: u32, h: u32) !void {
         if (side > 1 or w < 8 or h < 8 or rgba.len < @as(usize, w) * h * 4) return error.BadImage;
+        try self.fits(w, h);
         if (self.texels_stale) try self.rebuildTexels();
         try self.setSide(side, try self.gls.uploadRgba(rgba, w, h), true);
     }
@@ -429,6 +496,7 @@ pub const Engine = struct {
     /// use it as the work image as is.
     pub fn setImageGray(self: *Engine, side: usize, data: []const f32, w: u32, h: u32, preprocess: bool) !void {
         if (side > 1 or w < 8 or h < 8 or data.len < @as(usize, w) * h) return error.BadImage;
+        try self.fits(w, h);
         if (self.texels_stale) try self.rebuildTexels();
         try self.setSide(side, self.gls.uploadGray(data, w, h), preprocess);
     }
@@ -456,7 +524,7 @@ pub const Engine = struct {
         return .{
             .n_octaves = s.n_octaves, .max_points = s.max_points, .min_contrast = s.min_contrast, .radius = s.radius,
             .tau = s.tau, .nt = s.nt, .auto_nt = s.auto_nt, .second_ori = s.second_ori,
-            .structure = .{ .n_sigma = s.n_sigma, .n_angle = s.n_angle, .n_r = s.n_r },
+            .structure = .{ .n_sigma = @min(s.n_sigma, gls_mod.maxSigma(self.g.lim.max_workgroup_storage)), .n_angle = s.n_angle, .n_r = s.n_r },
             .n_trials = s.n_trials, .inlier_px = s.inlier_px, .scale_lo = s.scale_lo, .scale_hi = s.scale_hi, .seed = s.seed,
         };
     }
@@ -464,15 +532,90 @@ pub const Engine = struct {
     /// What a fitted pose may do to the moving image (settings scale_lo … max_persp).
     fn fitLimits(self: *const Engine) match_mod.Limits {
         const s = &self.set;
+        const im = self.workImage(0);
         return .{
-            .w = @floatFromInt(@max(self.sides[0].w, 2)), .h = @floatFromInt(@max(self.sides[0].h, 2)),
+            .w = @floatFromInt(@max(im.w, 2)), .h = @floatFromInt(@max(im.h, 2)),
             .scale_lo = s.scale_lo, .scale_hi = s.scale_hi, .max_aniso = @max(1, s.max_aniso), .max_persp = @max(1, s.max_persp),
         };
     }
 
     /// The sanity check of a pose fitted to matches (match.zig poseCheck).
+    /// (The scale limits are between the images as the keypoint steps see them: a pair whose pixel
+    /// sizes differ tenfold is not out of bounds for that.)
     pub fn fitCheck(self: *const Engine, H: lie.Mat3) match_mod.Verdict {
-        return match_mod.poseCheck(H, self.fitLimits());
+        return match_mod.poseCheck(self.workPose(H), self.fitLimits());
+    }
+
+    // ── working size ──
+    fn longSide(self: *const Engine, s: usize) f64 {
+        return @floatFromInt(@max(self.sides[s].w, self.sides[s].h));
+    }
+
+    /// The longest side the keypoint steps allow now: the setting, or the automatic search's.
+    fn sizeCap(self: *const Engine) f64 {
+        return if (self.set.work_size != 0) @floatFromInt(@max(self.set.work_size, 64)) else self.auto_size;
+    }
+
+    /// The size side s is worked on at.
+    fn workingSize(self: *const Engine, s: usize) [2]u32 {
+        const long = self.longSide(s);
+        const to = self.sizeCap();
+        // (a reduction by a few pixels would only blur)
+        if (long < 1.1 * to) return .{ self.sides[s].w, self.sides[s].h };
+        const w: f64 = @floatFromInt(self.sides[s].w);
+        const h: f64 = @floatFromInt(self.sides[s].h);
+        return .{ @max(8, @as(u32, @intFromFloat(@round(w * to / long)))), @max(8, @as(u32, @intFromFloat(@round(h * to / long)))) };
+    }
+
+    /// Make the images the keypoint steps work on.
+    fn reduce(self: *Engine) void {
+        const sizes = [2][2]u32{ self.workingSize(0), self.workingSize(1) };
+        if (!std.meta.eql(sizes, self.last_sizes)) self.gls.dropScratch();
+        self.last_sizes = sizes;
+        for (&self.work, 0..) |*wk, s| {
+            const sd = &self.sides[s];
+            const to = sizes[s];
+            wk.w = to[0];
+            wk.h = to[1];
+            wk.fx = @as(f64, @floatFromInt(sd.w)) / @as(f64, @floatFromInt(to[0]));
+            wk.fy = @as(f64, @floatFromInt(sd.h)) / @as(f64, @floatFromInt(to[1]));
+            if (!wk.reduced()) {
+                wk.buf = sd.work;
+                continue;
+            }
+            self.g.ensure(&wk.own, @as(u64, wk.w) * wk.h * self.gls.texelBytes());
+            overlay_mod.shrink(self, sd.work, sd.w, sd.h, wk.own, wk.w, wk.h);
+            wk.buf = wk.own;
+        }
+        if (self.work[0].reduced() or self.work[1].reduced())
+            self.events.log("keypoints at {d}×{d} and {d}×{d}", .{ self.work[0].w, self.work[0].h, self.work[1].w, self.work[1].h });
+    }
+
+    /// A pose between the working images as one between the images, and back.
+    fn fullPose(self: *const Engine, H: lie.Mat3) lie.Mat3 {
+        if (!self.work[0].reduced() and !self.work[1].reduced()) return H;
+        return unitPose(lie.mul3(lie.mul3(self.work[1].toFull(), H), lie.inv3(self.work[0].toFull())));
+    }
+    fn workPose(self: *const Engine, H: lie.Mat3) lie.Mat3 {
+        if (!self.work[0].reduced() and !self.work[1].reduced()) return H;
+        return unitPose(lie.mul3(lie.mul3(lie.inv3(self.work[1].toFull()), H), self.work[0].toFull()));
+    }
+    fn unitPose(H: lie.Mat3) lie.Mat3 {
+        var o = H;
+        if (@abs(H[8]) > 1e-12) for (&o) |*v| {
+            v.* /= H[8];
+        };
+        return o;
+    }
+
+    /// Keypoints read from the device in full pixels (position, and the scale they were found at).
+    fn fullKps(wk: Working, kps: []gls_mod.Kp) void {
+        if (!wk.reduced()) return;
+        for (kps) |*k| {
+            k.x = @floatCast((@as(f64, k.x) - 0.5) * wk.fx + 0.5);
+            k.y = @floatCast((@as(f64, k.y) - 0.5) * wk.fy + 0.5);
+            k.pad = @floatCast(@as(f64, k.pad) * wk.scale());
+        }
     }
 
     fn warnFit(self: *Engine) void {
@@ -547,25 +690,40 @@ pub const Engine = struct {
         return p;
     }
 
+    /// A side's image for the keypoint steps (before the first detect, the image itself).
     fn workImage(self: *const Engine, s: usize) pg_mod.Image {
-        return .{ .buf = self.sides[s].work, .w = self.sides[s].w, .h = self.sides[s].h };
+        const wk = self.work[s];
+        if (wk.w == 0) return .{ .buf = self.sides[s].work, .w = self.sides[s].w, .h = self.sides[s].h };
+        return .{ .buf = wk.buf, .w = wk.w, .h = wk.h };
     }
 
-    /// Keypoints and descriptors on both work images (settings.detector).
+    /// Keypoints and descriptors on both work images (settings.detector, settings.work_size).
     pub fn detect(self: *Engine) !DetectResult {
         try self.needImages();
+        self.auto_size = @min(AUTO_START, @max(AUTO_LEAST, 2 * @min(self.longSide(0), self.longSide(1))));
+        return self.detectNow();
+    }
+
+    fn detectNow(self: *Engine) !DetectResult {
         self.dropPosGift();
         self.matched = false;
-        if (self.set.detector == .pos_gift) return self.detectPosGift();
+        self.reduce();
+        if (self.set.detector == .pos_gift) {
+            const r = try self.detectPosGift();
+            self.detected = true;
+            return r;
+        }
         const gs = self.glsSettings();
+        if (gs.structure.n_sigma < self.set.n_sigma)
+            self.events.log("GLS-MIFT: {d} filter scales instead of {d}, the most this GPU's workgroup memory holds", .{ gs.structure.n_sigma, self.set.n_sigma });
         self.gls.applySettings(gs);
         if (try self.gls.setStructure(gs.structure))
             self.events.log("GLS-MIFT structure: {d} scales, {d} orientations ({d} sectors), {d} rings → {d}-float descriptor", .{ gs.structure.n_sigma, gs.structure.n_angle, 2 * gs.structure.n_angle, gs.structure.n_r, self.gls.des_dim });
         self.gls.nt_used.clearRetainingCapacity();
         var out: DetectResult = .{};
         for (0..2) |s| {
-            const sd = &self.sides[s];
-            const n = try self.gls.detect(sd.work, sd.w, sd.h, @intCast(s));
+            const im = self.workImage(s);
+            const n = try self.gls.detect(im.buf, im.w, im.h, @intCast(s));
             self.kp_n[s] = n;
             self.levels[s].clearRetainingCapacity();
             try self.levels[s].appendSlice(self.gpa, self.gls.last_levels.items);
@@ -575,6 +733,7 @@ pub const Engine = struct {
         out.levels1 = @intCast(self.levels[0].items.len);
         out.levels2 = @intCast(self.levels[1].items.len);
         self.matched = false;
+        self.detected = true;
         self.events.log("kps {d}/{d}  threshold {d:.5} / {d:.5}", .{ out.n1, out.n2, if (self.gls.nt_used.items.len > 0) self.gls.nt_used.items[0] else 0, if (self.gls.nt_used.items.len > 1) self.gls.nt_used.items[1] else 0 });
         return out;
     }
@@ -596,7 +755,9 @@ pub const Engine = struct {
     fn matchPosGift(self: *Engine) !MatchResult {
         const d = &(self.pg_det orelse return error.DetectFirst);
         const pg = try self.posGift();
-        const r = try pg.match(self.workImage(0), self.workImage(1), d);
+        var r = try pg.match(self.workImage(0), self.workImage(1), d);
+        r.H = self.fullPose(r.H);
+        r.Haff = self.fullPose(r.Haff);
         // Two candidates: the pooled fit and POS's. POS keeps the correspondences within pos_px of
         // one homography: few on a deformed pair, and the fit through them can fall far behind the
         // pooled fit. A candidate that fails the sanity check gives way to one that passes;
@@ -636,15 +797,130 @@ pub const Engine = struct {
     }
 
     /// Match the detected keypoints and fit the pose; the fit becomes the engine's pose.
+    ///
+    /// With the automatic working size, a fit that few keypoints back is tried again at twice the
+    /// size (keypoints included), up to AUTO_MOST, and the best backed one stays.
     pub fn match(self: *Engine) !MatchResult {
+        const most = @min(AUTO_MOST, @max(self.longSide(0), self.longSide(1)));
+        if (!self.detected or self.set.work_size != 0 or !self.work[0].reduced() and !self.work[1].reduced()) return self.matchNow();
+        self.cancel = false;
+        var best_at: f64 = 0;
+        var best: u32 = 0;
+        while (true) {
+            const at = self.auto_size;
+            if (self.matchNow()) |r| {
+                const c = try self.consensus();
+                if (c.agree >= 125 and 10 * c.agree >= c.of) return r;
+                if (c.agree >= best) {
+                    best = c.agree;
+                    best_at = at;
+                }
+                if (self.cancel or 1.1 * at >= most) {
+                    if (best_at == at) return r;
+                    break;
+                }
+            } else |err| {
+                if (err != error.NoKeypointsMoving and err != error.NoKeypointsFixed) return err;
+                if (1.1 * at >= most) {
+                    if (best_at == 0) return err;
+                    break;
+                }
+            }
+            self.auto_size = @min(2 * at, most);
+            self.events.log("few keypoints agree at {d} px: again at {d} px", .{ at, self.auto_size });
+            _ = try self.detectNow();
+        }
+        self.auto_size = best_at;
+        _ = try self.detectNow();
+        return self.matchNow();
+    }
+
+    fn matchNow(self: *Engine) !MatchResult {
+        const r = try self.matchPair();
+        self.H_match = r.H;
+        return r;
+    }
+
+    /// How far the keypoints back the last match's fit: how many matches lie within inlier_px of it,
+    /// the keypoints of the image with fewer, and whether that is too few to trust the pose.
+    ///
+    /// The limits come from 120 synthetic pairs per detector, the obstacles growing until most fail
+    /// (tests/test_synthetic.py --hidden): for POS-GIFT, 125 inliers caught 32 of 45 wrong poses and
+    /// doubted 3 of 75 right ones (a small image can have fewer but a large share of its keypoints);
+    /// for GLS-MIFT, 1.5% of its many keypoints caught 66 of 69 and doubted 8 of 51.
+    pub fn consensus(self: *Engine) !Consensus {
+        if (!self.matched) return error.DetectFirst;
+        const gpa = self.gpa;
+        const n = self.keypointCounts();
+        const ka = try gpa.alloc(gls_mod.Kp, n[0]);
+        defer gpa.free(ka);
+        const kb = try gpa.alloc(gls_mod.Kp, n[1]);
+        defer gpa.free(kb);
+        const mj = try gpa.alloc(u32, n[0]);
+        defer gpa.free(mj);
+        return (try self.pairData(ka, kb, mj)).cons;
+    }
+
+    /// Keypoints of each side as keypoints() gives them (the fixed side's in the last match's frame).
+    pub fn keypointCounts(self: *const Engine) [2]u32 {
+        return .{ self.kp_n[0], if (self.match_pos) self.pg.?.last.n2 else self.kp_n[1] };
+    }
+
+    /// What a front end shows after detect or match, in one round trip: both sides' keypoints
+    /// (keypointCounts), each moving keypoint's match, and the consensus (after detect alone, no
+    /// matches and an empty consensus).
+    pub fn pairData(self: *Engine, ka: []gls_mod.Kp, kb: []gls_mod.Kp, mj: []u32) !PairData {
+        const n = self.keypointCounts();
+        if (ka.len < n[0] or kb.len < n[1] or mj.len < n[0]) return error.BufferTooSmall;
+        var out: PairData = .{ .n1 = n[0], .n2 = n[1] };
+        @memset(mj[0..n[0]], 0xffffffff);
+        const pos_last = if (self.match_pos) self.pg.?.last else null;
+        if (n[0] > 0) self.g.read(self.gls.kps, 0, std.mem.sliceAsBytes(ka[0..n[0]]));
+        if (n[1] > 0) self.g.read(if (pos_last) |l| l.kps_b else self.gls.kps_b, 0, std.mem.sliceAsBytes(kb[0..n[1]]));
+        if (self.matched and n[0] > 0) self.g.read(self.gls.match_j, 0, std.mem.sliceAsBytes(mj[0..n[0]]));
+        try self.g.wait();
+        if (pos_last) |l| if (l.back) |M| for (kb[0..n[1]]) |*k| mapKp(M, k);
+        fullKps(self.work[0], ka[0..n[0]]);
+        fullKps(self.work[1], kb[0..n[1]]);
+        const px = self.set.inlier_px * self.work[1].scale();
+        out.inlier_px = @floatCast(px);
+        if (!self.matched) return out;
+        const r2 = px * px;
+        var agree: u32 = 0;
+        for (mj[0..n[0]], ka[0..n[0]]) |k, a| {
+            if (k >= n[1]) continue;
+            const q = lie.mapPt(self.H_match, a.x, a.y);
+            const dx = q[0] - kb[k].x;
+            const dy = q[1] - kb[k].y;
+            agree += @intFromBool(dx * dx + dy * dy <= r2);
+        }
+        const of = @min(n[0], n[1]);
+        const share = @as(f64, @floatFromInt(agree)) / @as(f64, @floatFromInt(@max(of, 1)));
+        const weak = if (self.match_pos) agree < 125 and share < 0.1 else agree < 40 or share < 0.015;
+        out.cons = .{ .agree = agree, .of = of, .weak = @intFromBool(weak) };
+        return out;
+    }
+
+    /// A keypoint moved by the homography M (its score and scale stay).
+    fn mapKp(M: lie.Mat3, k: *gls_mod.Kp) void {
+        const q = lie.mapPt(M, k.x, k.y);
+        k.x = @floatCast(q[0]);
+        k.y = @floatCast(q[1]);
+    }
+
+    fn matchPair(self: *Engine) !MatchResult {
         try self.needImages();
-        if (self.kp_n[0] == 0 or self.kp_n[1] == 0) return error.DetectFirst;
+        if (!self.detected) return error.DetectFirst;
+        if (self.kp_n[0] == 0) return error.NoKeypointsMoving;
+        if (self.kp_n[1] == 0) return error.NoKeypointsFixed;
         self.gls.limits = self.fitLimits();
         if (self.set.detector == .pos_gift) return self.matchPosGift();
         if (self.pg_det != null) return error.DetectFirst;
         self.gls.applySettings(self.glsSettings());
         const s = &self.set;
-        const r = try self.gls.matchPair(self.kp_n[0], self.kp_n[1], self.sides[0].w, self.sides[0].h, self.sides[1].w, self.sides[1].h, .{
+        const a = self.workImage(0);
+        const b = self.workImage(1);
+        var r = try self.gls.matchPair(self.kp_n[0], self.kp_n[1], a.w, a.h, b.w, b.h, .{
             .method = switch (s.match_method) {
                 .lofsc => .lofsc,
                 .prosac => .prosac,
@@ -654,6 +930,7 @@ pub const Engine = struct {
             .mutual = s.mutual,
             .per_octave = s.per_octave,
         }, self.levels[0].items, self.levels[1].items);
+        r.H = self.fullPose(r.H);
         self.H = r.H;
         self.matched = true;
         self.events.log("match {s} {s}  corr {d}  inliers {d}", .{ @tagName(s.match_method), if (s.per_octave) "per-octave" else "global", self.gls.corr_count, r.ninl });
@@ -700,18 +977,14 @@ pub const Engine = struct {
                 self.g.read(last.kps_b, 0, std.mem.sliceAsBytes(out[0..n]));
                 try self.g.wait();
             }
-            if (last.back) |M| for (out[0..n]) |*k| {
-                const x: f64 = k.x;
-                const y: f64 = k.y;
-                const z = M[6] * x + M[7] * y + M[8];
-                k.x = @floatCast((M[0] * x + M[1] * y + M[2]) / z);
-                k.y = @floatCast((M[3] * x + M[4] * y + M[5]) / z);
-            };
+            if (last.back) |M| for (out[0..n]) |*k| mapKp(M, k);
+            fullKps(self.work[1], out[0..n]);
             return last.n2;
         }
         const n = @min(self.kp_n[side], @as(u32, @intCast(out.len)));
         if (n == 0) return self.kp_n[side];
         try self.gls.readKps(side, n, out);
+        fullKps(self.work[side], out[0..n]);
         return self.kp_n[side];
     }
 

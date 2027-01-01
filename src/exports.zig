@@ -10,8 +10,23 @@ const gpu_mod = @import("gpu/gpu.zig");
 
 const Engine = engine.Engine;
 
+/// Record why an operation failed, for zc_error, and return its failure code. The front ends put the
+/// operation's name before the message.
 fn failed(e: *Engine, what: []const u8, err: anyerror) i32 {
-    e.fail("{s}: {s}", .{ what, @errorName(err) });
+    _ = what;
+    e.fail("{s}", .{switch (err) {
+        error.NoImages, error.NoImage => "set the moving and the fixed image first",
+        error.BadImage => "an image needs at least 8 × 8 pixels",
+        error.ImageTooLarge => "the image is larger than this GPU's buffers allow",
+        error.DetectFirst => "detect keypoints first",
+        error.ReducedImage => "the keypoint steps ran on a reduced image: set work_size to the image's size first",
+        error.NoKeypointsMoving => "no keypoints on the moving image (it has too little detail, or is too small)",
+        error.NoKeypointsFixed => "no keypoints on the fixed image (it has too little detail, or is too small)",
+        error.PipelineFailed => "a GPU kernel did not build (the log names it)",
+        error.DispatchTooLarge => "the images are too large for this GPU",
+        error.OutOfMemory => "out of memory (a smaller work_size, or smaller images, need less)",
+        else => @errorName(err),
+    }});
     return -1;
 }
 
@@ -294,6 +309,7 @@ export fn zc_pg_maps(e: *Engine, side: u32, out: [*]f32, len: usize) i32 {
     if (side > 1 or e.pg_det == null) return failed(e, "pg_maps", error.DetectFirst);
     const pg = &e.pg.?;
     const sd = e.sides[side];
+    if (e.work[side].w != sd.w or e.work[side].h != sd.h) return failed(e, "pg_maps", error.ReducedImage);
     const n = @as(usize, pg.S.no) * sd.w * sd.h;
     if (len < n) return failed(e, "pg_maps", error.BufferTooSmall);
     e.g.read(pg.sides[side].cs0, 0, std.mem.sliceAsBytes(out[0..n]));
@@ -376,6 +392,23 @@ export fn zc_fit_check(e: *Engine, H: *const [9]f64) u32 {
 export fn zc_matches(e: *Engine, out: [*]u32, cap: usize) i32 {
     const n = e.matches(out[0..cap]) catch |err| return failed(e, "matches", err);
     return @intCast(n);
+}
+
+/// How many matches agree with the last match's fit, of how many keypoints, and whether that is too
+/// few to trust it (engine.zig consensus).
+export fn zc_consensus(e: *Engine, out: *engine.Consensus) i32 {
+    out.* = e.consensus() catch |err| return failed(e, "consensus", err);
+    return 0;
+}
+
+/// What a page shows after detect or match, in one round trip (engine.zig pairData): keypoints of
+/// both sides (4 floats each), each moving keypoint's match, the counts and the consensus. The
+/// buffers hold `cap` entries each.
+export fn zc_pair_data(e: *Engine, ka: [*]f32, kb: [*]f32, mj: [*]u32, cap: usize, out: *engine.PairData) i32 {
+    const A: [*]@import("gls.zig").Kp = @ptrCast(ka);
+    const B: [*]@import("gls.zig").Kp = @ptrCast(kb);
+    out.* = e.pairData(A[0..cap], B[0..cap], mj[0..cap]) catch |err| return failed(e, "pair_data", err);
+    return 0;
 }
 
 /// Spline control points (2·g·g floats, g = ffd_grid).
@@ -464,6 +497,26 @@ export fn zc_canvas(e: *Engine, H: *const [9]f64, inverse: u32, out: *overlay.Ca
 /// The overlay at H: moving and fixed images on the union canvas (zc_canvas size), f32 in [0, 1].
 export fn zc_overlay(e: *Engine, H: *const [9]f64, inverse: u32, out: *overlay.Canvas, moving: [*]f32, fixed: [*]f32, len: usize) i32 {
     out.* = overlay.overlay(e, H.*, inverse != 0, moving[0..len], fixed[0..len]) catch |err| return failed(e, "overlay", err);
+    return 0;
+}
+
+/// Tests: dispatches per submission (gpu.zig PORTION; 0: the default).
+export fn zc_tune_portion(n: u32) void {
+    gpu_mod.PORTION = if (n > 0) n else 64;
+}
+
+/// The overlay at H for display: a window (overlay.zig Window) of the union canvas averaged on the
+/// device, as gray RGBA words, the moving image then the fixed (w·h each).
+export fn zc_overlay_view(e: *Engine, H: *const [9]f64, inverse: u32, win: *const overlay.Window, out: [*]u32, len: usize) i32 {
+    overlay.overlayView(e, H.*, inverse != 0, win.*, out[0..len]) catch |err| return failed(e, "overlay_view", err);
+    return 0;
+}
+
+/// A window of a side's preprocessed image for display (gray RGBA words, w·h).
+export fn zc_work_view(e: *Engine, side: u32, win: *const overlay.Window, out: [*]u32, len: usize) i32 {
+    if (side > 1 or !e.sides[side].has) return failed(e, "work_view", error.NoImage);
+    e.refreshImages() catch |err| return failed(e, "work_view", err);
+    overlay.workView(e, side, win.*, out[0..len]) catch |err| return failed(e, "work_view", err);
     return 0;
 }
 

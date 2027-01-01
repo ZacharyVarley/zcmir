@@ -262,6 +262,23 @@ pub const Options = struct {
     limits: ?Limits = null,
 };
 
+/// Trials every fit runs at least (the local refits of some hundreds of samples settle the model).
+const MIN_TRIALS = 600;
+/// The chance a fit may stop early with of never having drawn a sample free of outliers.
+const MISS = 1e-6;
+
+/// Trials after which a search whose best model has `ninl` inliers among n matches may stop: the
+/// chance that none of them drew m inliers of it is MISS. (A better model has more inliers, so it
+/// would have been drawn by then with at least that certainty.)
+fn trialsNeeded(ninl: u32, n: usize, m: usize, most: u32) u32 {
+    const w = @as(f64, @floatFromInt(ninl)) / @as(f64, @floatFromInt(@max(n, 1)));
+    const all = std.math.pow(f64, @min(w, 1), @floatFromInt(m));
+    if (all >= 1 - 1e-12) return @min(MIN_TRIALS, most);
+    if (all <= 1e-12) return most;
+    const k = @log(MISS) / @log(1 - all);
+    return if (k >= @as(f64, @floatFromInt(most))) most else @min(most, @max(MIN_TRIALS, @as(u32, @intFromFloat(@ceil(k)))));
+}
+
 /// Robust fit of q ≈ H(p); `scores` (optional, higher is better) orders PROSAC's sampling (uniform
 /// sampling without them).
 pub fn fitRobust(gpa: std.mem.Allocator, px0: []const f64, py0: []const f64, qx0: []const f64, qy0: []const f64, scores: ?[]const f64, o: Options) !Fit {
@@ -304,7 +321,8 @@ pub fn fitRobust(gpa: std.mem.Allocator, px0: []const f64, py0: []const f64, qx0
     var best_n: u32 = 0;
     var used: u32 = 0;
     var t: u32 = 1;
-    while (t <= o.n_trials) : (t += 1) {
+    var need = o.n_trials;
+    while (t <= need) : (t += 1) {
         if (@as(f64, @floatFromInt(t)) > Tn and pool < n) {
             pool += 1;
             Tn = Tn * @as(f64, @floatFromInt(pool)) / @as(f64, @floatFromInt(@max(pool - m, 1)));
@@ -354,6 +372,7 @@ pub fn fitRobust(gpa: std.mem.Allocator, px0: []const f64, py0: []const f64, qx0
         best_q = cur.q;
         best_h = Hcur;
         best_n = cur.ninl;
+        need = trialsNeeded(best_n, n, m, o.n_trials);
     }
     if (best_n > 0) {
         reproj2(best_h, p.px, p.py, p.qx, p.qy, err);

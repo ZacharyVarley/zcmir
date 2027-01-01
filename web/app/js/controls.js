@@ -1,19 +1,16 @@
 /** Pose nudges from keyboard, wheel, and pointer — dest-pixel units. */
 
-export function typingTarget(el) {
-  if (!el || !el.tagName) return false;
-  const t = el.tagName;
-  if (t === "INPUT" || t === "TEXTAREA" || t === "SELECT") return true;
-  return !!el.isContentEditable;
-}
-
-export function geoAmps(a0, ratio, n) {
-  const o = [];
-  let a = +a0 || 0.08;
-  const r = Math.min(0.95, Math.max(0.2, +ratio || 0.5));
-  const k = Math.max(2, Math.min(12, n | 0));
-  for (let i = 0; i < k; i++) { o.push(a); a *= r; }
-  return o;
+/** Whether a key press belongs to what has the focus: a text field, an open dialog, or a checkbox,
+ *  switch or slider for the keys that work it. Otherwise it is a shortcut. */
+export function typingTarget(ev) {
+  const el = ev.target;
+  if (!el?.tagName) return false;
+  if (el.isContentEditable || el.closest("dialog")) return true;
+  if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
+  if (el.tagName === "BUTTON" || el.tagName === "SUMMARY") return ev.key === " " || ev.key === "Enter";
+  if (el.tagName !== "INPUT") return false;
+  if (!["checkbox", "radio", "range"].includes(el.type)) return true;
+  return ev.key === " " || ev.key === "Enter" || ev.key.startsWith("Arrow") || ev.key === "Home" || ev.key === "End" || ev.key.startsWith("Page");
 }
 
 const KEY = {
@@ -60,14 +57,34 @@ export function applyNudge(tan, delta) {
   for (const k of Object.keys(delta)) tan[k] = (tan[k] || 0) + delta[k];
 }
 
+/** The help dialog: [section, [[keys, what they do]]]; `backquotes` mark a key cap. */
 export const HELP = [
-  "Keys and mouse",
-  "  steps        D detect · G refine · H brute force · Esc stop · Ctrl+Z undo",
-  "  views        1–4 side tabs (keypoints, maps, score, brute force), 5 slices · L log",
-  "  stack        ← → or PageUp / PageDown slices · Home / End · Space play · O / M / F overlay, moving, fixed",
-  "  overlay      wheel zoom · drag pan · double-click fit",
-  "  edit pose    (turn on 'edit pose' in the overlay bar)",
-  "    keys       arrows translate · Q/E rotate · W/S scale · A/D, Z/X shear · , . [ ] perspective",
-  "    mouse      drag translate · shift-drag rotate · alt-drag scale · ctrl-drag shear / perspective",
-  "               wheel rotate · shift-wheel scale",
-].join("\n");
+  ["Steps", [
+    ["`A`", "Auto; in stack mode, register the stack"], ["`D`", "detect keypoints"], ["`G`", "refine the pose"], ["`H`", "brute force"], ["`Esc`", "stop the running step"],
+    ["`Ctrl` `Z`", "undo (with Shift: redo)"],
+  ]],
+  ["Overlay", [
+    ["wheel, pinch", "zoom"], ["drag", "pan; in swipe view, the divider"], ["double-click", "fit"],
+    ["`V`", "the next way to show both images (Shift: the previous)"], ["`O` `M` `F`", "both images, moving alone, fixed alone"],
+  ]],
+  ["Maps", [
+    ["click, tap", "preview the pose of a cell (Shift: the exact cell, not the local peak)"],
+    ["`Enter` `Esc`", "apply or cancel the preview"], ["double-click", "apply at once"], ["wheel, pinch", "zoom"],
+  ]],
+  ["Views", [
+    ["`1` … `4`", "keypoints, maps, score, brute force"], ["`5`", "slices (stack)"], ["`L`", "log"], ["`?`", "this help"],
+  ]],
+  ["Edit pose, when it is on", [
+    ["drag", "move; a corner or a control point on its own"], ["two fingers", "move, turn and scale"],
+    ["`Shift` drag", "turn"], ["`Alt` drag", "scale"], ["`Ctrl` drag", "perspective (affine: shear)"],
+    ["wheel", "turn; with Shift, scale"],
+    ["`←` `↑` `→` `↓`", "move"], ["`Q` `E`", "turn"], ["`W` `S`", "scale"], ["`A` `D` `Z` `X`", "stretch and shear"],
+    ["`,` `.` `[` `]`", "perspective"], ["`Shift` `Alt`", "with any of these keys: 4× or ¼ of the step"],
+  ]],
+  ["Stack", [
+    ["`←` `→`", "previous and next slice"], ["`Home` `End`", "first and last slice"], ["`Space`", "play"],
+  ]],
+  ["Images", [
+    ["drop, `Ctrl` `V`", "open: two together are moving, then fixed"],
+  ]],
+];

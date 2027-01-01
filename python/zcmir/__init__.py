@@ -11,7 +11,8 @@ serves it); this package passes arrays in and results out.
     s = zcmir.register_stack(moving_slices, fixed_slices)
     s.save_tiff("registered.tif", moving_slices)
 
-Images: numpy arrays (uint8 gray / RGB / RGBA, uint16 gray, float gray in [0, 1]) or paths.
+Images: numpy arrays (uint8 gray / RGB / RGBA; gray or RGB of any other type, stretched to its own
+range unless it is float in [0, 1]) or paths.
 Every function takes the engine's settings as keywords (``zcmir.settings()`` lists them). For
 step-by-step control (detect, match, the climb, maps, progress events) use ``zcmir.Registrar``.
 
@@ -203,6 +204,25 @@ class TileHeat:
     src: np.ndarray
 
 
+def _unit_range(a, preprocess):
+    """Gray values of any other type as the engine takes them, in [0, 1]. Floats already there (and
+    booleans) stay as they are; anything else (16-bit, signed, floats on a scale of their own) is
+    stretched from its smallest to its largest finite value, as the app shows a TIFF, with NaN and
+    infinities at the bottom. preprocess=False promises the pixels are used unchanged, so there
+    such an image is an error."""
+    a = a.astype(np.float64 if a.dtype.kind in "iu" and a.dtype.itemsize > 2 else np.float32, copy=False)
+    lo, hi = float(a.min()), float(a.max())
+    if lo >= 0 and hi <= 1:
+        return a
+    if not preprocess:
+        raise ValueError("preprocess=False uses the image as it is: pass float gray in [0, 1] without NaN")
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        ok = np.isfinite(a)
+        lo, hi = (float(a[ok].min()), float(a[ok].max())) if ok.any() else (0.0, 0.0)
+        a = np.where(ok, a, lo)
+    return (a - lo) / (hi - lo) if hi > lo else np.zeros_like(a)
+
+
 class Registrar:
     """Step-by-step control: one GPU device and one image pair, whose features and keypoints stay
     on the GPU between calls. (The functions — zcmir.register etc. — share one of these.)
@@ -252,7 +272,7 @@ class Registrar:
                     self.on_event(ev)
 
     def events(self):
-        """Progress events since the last call (dicts with "kind": log, trail, pose, sweep, swarm)."""
+        """Progress events since the last call (dicts with "kind": log, trail, progress, pose, sweep, swarm)."""
         self._drain()
         out, self._events = self._events, []
         return out
@@ -282,6 +302,8 @@ class Registrar:
     # ── images ──
     def _set(self, side, img, preprocess):
         a = np.asarray(img)
+        if a.ndim == 3 and a.shape[2] in (1, 2):  # gray with a channel axis, or gray + alpha
+            a = a[:, :, 0]
         if a.dtype == np.uint8:
             if a.ndim == 2:
                 a = np.repeat(a[:, :, None], 3, axis=2)
@@ -297,11 +319,11 @@ class Registrar:
             return self._check(rc, "set_image")
         if a.ndim == 3 and a.shape[2] in (3, 4):
             a = a[:, :, :3].astype(np.float64) @ np.array([0.299, 0.587, 0.114])
-        if a.dtype == np.uint16:
-            a = a / 65535.0
-        a = np.ascontiguousarray(a, dtype=np.float32)
         if a.ndim != 2:
-            raise ValueError("expected a gray image (h, w)")
+            raise ValueError(f"an image is (h, w), (h, w, 3) or (h, w, 4), not {a.shape}")
+        if a.size:
+            a = _unit_range(a, preprocess)
+        a = np.ascontiguousarray(a, dtype=np.float32)
         h, w = a.shape
         rc = self._lib.zc_set_image_gray(self._e, side, _fp(a), w, h, 1 if preprocess else 0)
         self._check(rc, "set_image")
@@ -568,6 +590,13 @@ class Registrar:
         return Search(_H(r.H), r.score, r.prev, bool(r.improved), r.count_a, r.count_b)
 
     # ── images at the pose, export ──
+    def consensus(self):
+        """After match(): (agree, of, weak): how many matches agree with its fit, of how many
+        keypoints (the image with fewer), and whether that is too few to trust the pose."""
+        c = _native.Consensus()
+        self._check(self._lib.zc_consensus(self._e, ctypes.byref(c)), "consensus")
+        return c.agree, c.of, bool(c.weak)
+
     def overlay(self, H=None, inverse=False):
         """Moving (warped, with the spline) and fixed images on the pose's union canvas.
         inverse: the fixed image backprojected into the moving frame."""

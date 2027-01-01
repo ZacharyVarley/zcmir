@@ -4,11 +4,13 @@ import {
   inv3, mapPts, movingCentroid, mul3, movingSrcCorners, parallelogramMove, HAffineFromPts, HHomographyFromPts,
   poseLine, summary, symEig, tangentKeys, unitAscent,
 } from "./lie.js";
-import { applyNudge, dragNudge, geoAmps, HELP, keyNudge, typingTarget, wheelNudge } from "./controls.js";
+import { applyNudge, dragNudge, HELP, keyNudge, typingTarget, wheelNudge } from "./controls.js";
 import { FFD_MAX, colormap, colorizeShifted, maskRsScale, rsCorrToSim, rsScaleCrop } from "./maps.js";
 import { isAffineHomography } from "./export_warp.js";
 import { TiffStream, channelsOf, crc32, pack, zipStore } from "./stackio.js";
 import { detColor, ffdOverlay } from "./ffdview.js";
+import { drawLayer, toCanvas } from "./layers.js";
+import { isImageFile, readImage, slicesOf } from "./imageio.js";
 
 // Registration runs in the zcmir engine (Zig + WGSL, zcmir/zcmir.wasm); this page is its UI.
 // Detection and matching defaults (src/settings.zig, src/gls.zig).
@@ -25,6 +27,10 @@ const METRIC_KEY = { "SMI": "smi", "SMI (edge)": "smi_edge", "E4 (normal scores)
 let zc = null;
 /** Map color theme. */
 let theme = 4;
+
+/** Most samples of the overlay's base layer, and the most pixels along a pane image's longer side:
+ *  a larger image is averaged on the GPU first (zoomed in, the overlay fetches what is visible). */
+const OVERLAY_PX = 3e6, PANE_PX = 1600;
 
 const $ = (id) => document.getElementById(id);
 function rsScaleBounds() {
@@ -50,10 +56,65 @@ function rsMapOptsInv(H) {
   return { cDest: [c[0], c[1]], sMin, sMax };
 }
 const logEl = $("log");
+const LOG_MAX = 200000;  // characters kept
+let logLen = 0;
 const log = (m) => {
-  logEl.textContent += m + "\n";
+  const line = m + "\n";
+  logEl.append(line);
+  logLen += line.length;
+  if (logLen > LOG_MAX) {
+    logEl.textContent = logEl.textContent.slice(-LOG_MAX / 2);
+    logLen = logEl.textContent.length;
+  }
   if ($("app").classList.contains("log-open")) logEl.scrollTop = logEl.scrollHeight;
 };
+
+/**
+ * A notice over the overlay: what happened and, with `action` { label, run }, what to do about it.
+ * Errors stay until closed, the others leave by themselves. A notice replaces the one with its key.
+ */
+function notify(text, { kind = "info", action = null, key = text } = {}) {
+  const box = $("notices");
+  for (const el of [...box.children]) if (el.dataset.key === key) el.remove();
+  const el = document.createElement("div");
+  el.className = `notice ${kind}`;
+  el.dataset.key = key;
+  const msg = document.createElement("span");
+  msg.textContent = text;
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "icon";
+  close.setAttribute("aria-label", "Dismiss");
+  close.innerHTML = '<svg><use href="#i-x"/></svg>';
+  close.onclick = () => el.remove();
+  el.append(msg, close);
+  if (action) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "act";
+    b.textContent = action.label;
+    b.onclick = () => { el.remove(); action.run(); };
+    el.append(b);
+  }
+  box.append(el);
+  while (box.children.length > 3) box.firstElementChild.remove();
+  // time to read it: longer texts and offers stay longer; a pointer on it holds it
+  if (kind !== "error") {
+    let t = 0;
+    const arm = () => { clearTimeout(t); t = setTimeout(() => el.remove(), 3500 + 45 * text.length + (action ? 7000 : 0)); };
+    el.onpointerenter = () => clearTimeout(t);
+    el.onpointerleave = arm;
+    arm();
+  }
+}
+const clearNotice = (key) => { for (const el of [...$("notices").children]) if (el.dataset.key === key) el.remove(); };
+/** An operation failed: the whole error into the log, its message on screen. */
+function fail(e, what) {
+  log(String(e?.stack || e));
+  const msg = String(e?.message || e).split("\n")[0].replace(/^[a-z_]+: /, "");  // (the engine call's name)
+  notify(`${what}: ${msg.length > 260 ? msg.slice(0, 260) + "…" : msg}`, { kind: "error", key: what, action: { label: "Show log", run: () => toggleLog(true) } });
+}
+const needPair = () => notify("Open a moving and a fixed image first.", { kind: "warn" });
 
 const job = { stop: false, kind: null };
 /** A stack registration in progress: it runs many jobs, and Stop ends the whole stack. */
@@ -71,8 +132,7 @@ function requestCancel() {
   if (!job.kind) return;
   job.stop = true;
   zc?.cancel();
-  const el = $("busy");
-  if (el && !el.hidden) el.textContent = `${el.textContent.replace(/ — stopping…$/, "")} — stopping…`;
+  showBusy();
 }
 function toggleLog(force) {
   const app = $("app");
@@ -81,7 +141,6 @@ function toggleLog(force) {
   $("btn-log").setAttribute("aria-pressed", String(on));
   $("btn-log").textContent = on ? "Hide log" : "Show log";
   if (on) logEl.scrollTop = logEl.scrollHeight;
-  else logEl.textContent = "";
   requestAnimationFrame(() => onStageChange());
 }
 function toggleRail(force) {
@@ -140,7 +199,7 @@ function syncModelUi() {
   if (app) app.dataset.ffd = ffd ? "on" : "off";
   if ($("ffd-g")) $("ffd-g").disabled = !ffd;
   const plan = $("auto-plan");
-  if (plan) plan.textContent = `detect → match → refine ${state.group}${ffd ? " + spline" : ""}`;
+  if (plan) plan.textContent = app?.dataset.images === "2" ? `detect → match → refine ${state.group}${ffd ? " + spline" : ""}` : "open two images first";
 }
 
 /* ── one workspace: the overlay, and a tabbed side column ── */
@@ -157,18 +216,36 @@ function setDock(which, user = false) {
   if (stackRun.active && !user) return;
   const app = $("app");
   const next = DOCKS.includes(which) ? which : "map";
+  if (user) showPanel("view");
   if (app.dataset.dock === next && !$("dock-" + next)?.hidden) return;
   app.dataset.dock = next;
   for (const name of DOCKS) {
     const pane = $("dock-" + name);
     if (pane) pane.hidden = next !== name;
     const btn = document.querySelector(`.dock-tab[data-dock="${name}"]`);
-    if (btn) btn.setAttribute("aria-pressed", String(next === name));
+    if (btn) btn.setAttribute("aria-selected", String(next === name));
   }
   requestAnimationFrame(() => requestAnimationFrame(() => onStageChange()));
 }
+/** Narrow screens: the panel under the overlay holds the steps or the chosen side view. Only the
+ *  user's own clicks change it, so a running step never takes the controls away. */
+function showPanel(which) {
+  $("app").dataset.panel = which;
+  $("tab-steps").setAttribute("aria-selected", String(which === "steps"));
+}
 document.querySelectorAll(".dock-tab").forEach((btn) => {
-  btn.onclick = () => setDock(btn.dataset.dock, true);
+  btn.onclick = () => (btn.dataset.dock ? setDock(btn.dataset.dock, true) : showPanel("steps"));
+});
+// arrow keys move between tabs, as in any tab list
+$("dock-bar").addEventListener("keydown", (ev) => {
+  const d = { ArrowRight: 1, ArrowLeft: -1 }[ev.key];
+  if (!d) return;
+  const tabs = [...document.querySelectorAll(".dock-tab")].filter((b) => b.offsetWidth);
+  const to = tabs[(tabs.indexOf(document.activeElement) + d + tabs.length) % tabs.length];
+  ev.preventDefault();
+  ev.stopPropagation();
+  to.focus();
+  to.click();
 });
 /* The inspector's pipeline cards: a header (status, settings summary, last result, run button)
  * over a body of settings. One card is open at a time; the choice is remembered per browser. */
@@ -200,15 +277,55 @@ function syncSummaries() {
   const band = on("band") ? `band ${val("bp-fine")}–${val("bp-coarse")} px` : "";
   set("sum-pre", [on("clahe") ? "CLAHE" : "", band, on("invert") ? "inverted" : ""].filter(Boolean).join(" · ") || "none");
   const pos = radioValue("detector") !== "gls";
-  set("sum-det", pos ? `POS-GIFT · ${on("pg-search") ? "any rotation" : "upright"}` : `GLS-MIFT · ${val("d-n_octaves") || ""} octaves`);
+  const size = { 0: "", 65536: " · full size" }[val("work-size")] ?? ` · ${val("work-size")} px`;
+  set("sum-det", (pos ? `POS-GIFT · ${on("pg-search") ? "any rotation" : "upright"}` : `GLS-MIFT · ${val("d-n_octaves") || ""} octaves`) + size);
   const px = val("d-inlier_px");
   const method = { lofsc: "Lo-FSC", prosac: "PROSAC", magsac: "MAGSAC++" }[val("match-method")] || "";
   set("sum-mat", `${method}${pos && on("pg-pos") ? " + POS" : ""}${px ? ` · ${px} px` : ""}`);
   const step = /^E4/.test(val("metric") || "") ? "line search" : "Gauss–Newton";
   const metric = val("metric") || "SMI";
   set("sum-pose", `${metric}${metric !== "NCC" && on("sym") ? " · sym" : ""} · ${step}`);
+  markChanged();
   set("sum-search", searchMode() === "cloud" ? `cloud · ${val("hho-n")} seeds` : `sweep · ${sweepShape().join(" × ")}`);
   syncSweepUi();
+}
+
+/** The controls of a card that differ from the page's defaults. Ones the app sets itself (an automatic
+ *  spread or threshold, half precision on a GPU without it) are disabled and do not count. */
+function changedIn(card) {
+  return [...card.querySelectorAll(".card-body input, .card-body select")].filter((el) => {
+    if (el.disabled) return false;
+    if (el.type === "checkbox" || el.type === "radio") return el.checked !== el.defaultChecked;
+    if (el.tagName === "SELECT") return el.selectedIndex !== Math.max(0, [...el.options].findIndex((o) => o.defaultSelected));
+    return el.value !== el.defaultValue;
+  });
+}
+/** Mark the cards whose settings are not the defaults, and give each a way back to them. */
+function markChanged() {
+  for (const card of document.querySelectorAll(".card[data-card]")) {
+    const n = changedIn(card).length;
+    card.toggleAttribute("data-changed", n > 0);
+    card.querySelector(".card-toggle .name").title = n ? "Some settings differ from the defaults" : "";
+  }
+}
+for (const card of document.querySelectorAll(".card[data-card]")) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "ghost tight card-reset";
+  b.textContent = "reset to defaults";
+  b.onclick = () => {
+    if (job.kind || stackRun.active) return;
+    for (const el of changedIn(card)) {
+      const radio = el.type === "radio";
+      if (radio || el.type === "checkbox") el.checked = el.defaultChecked;
+      else if (el.tagName === "SELECT") el.selectedIndex = Math.max(0, [...el.options].findIndex((o) => o.defaultSelected));
+      else el.value = el.defaultValue;
+      // (of a choice, only the option now chosen reports)
+      if (!radio || el.checked) for (const type of ["input", "change"]) el.dispatchEvent(new Event(type, { bubbles: true }));
+    }
+    syncSummaries();
+  };
+  card.querySelector(".card-body").append(b);
 }
 
 /** The sweep's grid sizes as the engine will build them (rotations, scales, then shear and
@@ -243,9 +360,10 @@ $("rail").addEventListener("change", syncSummaries);
 $("rail").addEventListener("input", syncSummaries);
 $("btn-rail-show").onclick = () => toggleRail(false);
 window.addEventListener("keydown", (ev) => {
-  if (typingTarget(ev.target)) return;
+  if (typingTarget(ev)) return;
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
   if (ev.key === "l" || ev.key === "L") { ev.preventDefault(); toggleLog(); }
+  else if ((ev.key === "a" || ev.key === "A") && !tweakOn()) { ev.preventDefault(); $($("app").dataset.mode === "stack" ? "btn-stack-run" : "btn-auto").click(); }
   else if ((ev.key === "d" || ev.key === "D") && !tweakOn()) { ev.preventDefault(); $("btn-run").click(); }
   else if (ev.key === "g" || ev.key === "G") { ev.preventDefault(); $("btn-grad").click(); }
   else if (ev.key === "h" || ev.key === "H") { ev.preventDefault(); $("btn-hho-align").click(); }
@@ -254,7 +372,28 @@ window.addEventListener("keydown", (ev) => {
   else if (ev.key === "Escape") { requestCancel(); }
 });
 $("btn-log").onclick = () => toggleLog();
-$("btn-keys").onclick = () => { toggleLog(true); log(HELP); };
+function showHelp() {
+  const body = $("help-body");
+  if (!body.childElementCount) {
+    for (const [title, rows] of HELP) {
+      const sec = document.createElement("section");
+      sec.append(Object.assign(document.createElement("h3"), { textContent: title }));
+      const dl = document.createElement("dl");
+      for (const [keys, what] of rows) {
+        const dt = document.createElement("dt");
+        // `key` is a key cap, the rest plain text
+        for (const [k, part] of keys.split("`").entries()) dt.append(k % 2 ? Object.assign(document.createElement("kbd"), { textContent: part }) : part);
+        dl.append(dt, Object.assign(document.createElement("dd"), { textContent: what }));
+      }
+      sec.append(dl);
+      body.append(sec);
+    }
+  }
+  if (!$("help").open) $("help").showModal();
+}
+$("btn-keys").onclick = showHelp;
+$("btn-help-close").onclick = () => $("help").close();
+$("help").addEventListener("click", (ev) => { if (ev.target === $("help")) $("help").close(); });  // the backdrop
 $("btn-rail").onclick = () => toggleRail();
 
 
@@ -269,9 +408,9 @@ const DESCRIBE = [
   ["nt", 0, 0, 5, 0.001, "Feature-map soft threshold. Ignored while auto threshold is on.", "threshold"],
 ];
 const MATCH = [
-  ["inlier_px", INLIER_PX, 0.5, 80, 0.5, "How far a match may sit from the robust fit's model and still be its inlier. The fit is chosen and its matches are kept at this distance; the inliers drawn are the matches within it of the matching fit.", "inlier px"],
-  ["scale_lo", 0.2, 0.05, 2, 0.05, "Smallest area scale kept. Scale is the square root of the affine area change; 1 preserves area.", "scale min"],
-  ["scale_hi", 5, 1, 30, 0.1, "Largest area scale kept.", "scale max"],
+  ["inlier_px", INLIER_PX, 0.5, 80, 0.5, "How far a match may sit from the robust fit's model and still be its inlier. The fit is chosen and its matches are kept at this distance; the inliers drawn are the matches within it of the matching fit.", "inlier distance, px"],
+  ["scale_lo", 0.2, 0.05, 2, 0.05, "Smallest area scale kept. Scale is the square root of the affine area change; 1 preserves area.", "smallest scale"],
+  ["scale_hi", 5, 1, 30, 0.1, "Largest area scale kept.", "largest scale"],
   ["max_aniso", 5, 1, 20, 0.5, "Pose limit: the most a fitted pose may stretch the moving image (the ratio of its two local scales at the image center). A fit beyond it is set aside.", "max stretch"],
   ["max_persp", 3, 1, 20, 0.5, "Pose limit: the most perspective a fitted pose may have (the ratio of its local scale between the moving image's corners). A fit whose horizon crosses the image, or that mirrors it, is always set aside.", "max perspective"],
   ["n_trials", N_TRIALS, 256, MAX_TRIALS, 256, "Random trials for Lo-FSC / PROSAC / MAGSAC++", "trials"],
@@ -322,53 +461,21 @@ const TAN_KEYS = [
   ["al", -0.4, 0.4], ["ga", -0.4, 0.4], ["px", -0.02, 0.02], ["py", -0.02, 0.02],
 ];
 
-function cropSpecimen(rgba, w, h, thresh = 5) {
-  let x0 = w, y0 = h, x1 = 0, y1 = 0;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const i = (y * w + x) * 4;
-    const g = (rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3;
-    if (g > thresh) { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x >= x1) x1 = x + 1; if (y >= y1) y1 = y + 1; }
-  }
-  if (x1 <= x0) return { rgba, w, h };
-  const nw = x1 - x0, nh = y1 - y0;
-  const out = new Uint8ClampedArray(nw * nh * 4);
-  for (let y = 0; y < nh; y++) out.set(rgba.subarray(((y0 + y) * w + x0) * 4, ((y0 + y) * w + x1) * 4), y * nw * 4);
-  return { rgba: out, w: nw, h: nh };
-}
-
-
-function fitDraw(cv, img, w, h, pad) {
+/** An image (with its view, see bakeSide) fitted into a pane's canvas; returns where it landed. */
+function fitDraw(cv, img) {
   const ctx = cv.getContext("2d");
   const dpr = devicePixelRatio || 1;
   const rw = cv.clientWidth, rh = cv.clientHeight;
   cv.width = Math.max(1, rw * dpr); cv.height = Math.max(1, rh * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = "#0c0c0c"; ctx.fillRect(0, 0, rw, rh);
-  const p = pad || { l: 0, r: 0, t: 0, b: 0 };
-  if (!img) {
-    ctx.fillStyle = "#5c5c5c";
-    ctx.font = "12px ui-sans-serif, system-ui";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("drop image", rw / 2, rh / 2);
-    return { s: 1, ox: 0, oy: 0, w: w || 1, h: h || 1 };
+  const { w, h, view: v } = img;
+  const s = Math.min(rw / w, rh / h);
+  const ox = (rw - w * s) / 2, oy = (rh - h * s) / 2;
+  if (v && s > 0) {
+    ctx.imageSmoothingEnabled = v.k * s * dpr < 1;
+    ctx.drawImage(v.cv, ox, oy, v.w * v.k * s, v.h * v.k * s);
   }
-  const bytes = img.byteLength != null ? img.byteLength : img.length;
-  w = Math.max(1, w | 0); h = Math.max(1, h | 0);
-  if (bytes && bytes % 4 === 0 && bytes !== w * h * 4) {
-    if (bytes % (w * 4) === 0) h = bytes / (w * 4);
-    else if (bytes % (h * 4) === 0) w = bytes / (h * 4);
-  }
-  const innerW = Math.max(1, rw - (p.l || 0) - (p.r || 0));
-  const innerH = Math.max(1, rh - (p.t || 0) - (p.b || 0));
-  const s = Math.min(innerW / w, innerH / h);
-  const dw = w * s, dh = h * s;
-  const ox = (p.l || 0) + (innerW - dw) / 2, oy = (p.t || 0) + (innerH - dh) / 2;
-  const tmp = document.createElement("canvas");
-  tmp.width = w; tmp.height = h;
-  tmp.getContext("2d").putImageData(new ImageData(img instanceof Uint8ClampedArray ? img : new Uint8ClampedArray(img), w, h), 0, 0);
-  ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(tmp, ox, oy, dw, dh);
   return { s, ox, oy, w, h };
 }
 
@@ -416,7 +523,7 @@ const MAP_PANES = {
   shift: { cv: "cv-map", meta: "map-meta" },
   rs: { cv: "cv-rs", meta: "rs-meta" },
 };
-const RS_PAD = { l: 38, r: 8, t: 8, b: 24 };
+const RS_PAD = { l: 38, r: 18, t: 8, b: 24 };  // (r: half of the last label)
 const NO_PAD = { l: 0, r: 0, t: 0, b: 0 };
 
 /** Colorized map image, cached on the result per theme / log / scale band. */
@@ -679,6 +786,9 @@ function showCompiling({ done, total }) {
   const el = $("compiling");
   if (!el) return;
   compilePending = done < total;
+  // (a few compile between steps all the time: worth saying when there are many)
+  busy.compile = compilePending && total > 8 ? `preparing the GPU ${done} / ${total}, first time only` : "";
+  if (busy.timer) showBusy();
   if (!compilePending) {
     clearTimeout(compileShowTimer);
     compileShowTimer = 0;
@@ -817,6 +927,8 @@ function drawMatchLines(vis) {
     ];
   };
   ctx.lineCap = "round";
+  // fainter the more there are, so the images stay visible; outliers dashed, not only red
+  const many = Math.max(0.12, Math.min(0.55, 5 / Math.sqrt(Math.max(1, vis.shown))));
   for (let i = 0; i < state.matchJ.length; i++) {
     const j = state.matchJ[i];
     if (j === 0xFFFFFFFF || j >= state.kpsR.length) continue;
@@ -828,71 +940,15 @@ function drawMatchLines(vis) {
     const [x0, y0] = to($("cv-left"), state._viewL, state.kpsL[i]);
     const [x1, y1] = to($("cv-right"), state._viewR, state.kpsR[j]);
     ctx.strokeStyle = lineColor(i);
-    ctx.globalAlpha = picked || !showAll ? 0.95 : 0.55;
+    ctx.globalAlpha = picked || !showAll ? 0.95 : state.inlier?.[i] ? many : Math.min(0.7, 2 * many);
+    ctx.setLineDash(state.inlier?.[i] ? [] : [5, 4]);
     ctx.lineWidth = picked || !showAll ? 1.6 : 0.9;
     ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
   }
 }
 
-function putGray(cv, g, w, h) {
-  if (!cv || cv.width !== w || cv.height !== h) {
-    cv = document.createElement("canvas");
-    cv.width = w; cv.height = h;
-  }
-  const id = new ImageData(w, h);
-  const d = id.data, n = w * h;
-  for (let i = 0, j = 0; i < n; i++, j += 4) {
-    const v = g[i] <= 0 ? 0 : g[i] >= 1 ? 255 : (g[i] * 255 + 0.5) | 0;
-    d[j] = d[j + 1] = d[j + 2] = v; d[j + 3] = 255;
-  }
-  cv.getContext("2d").putImageData(id, 0, 0);
-  return cv;
-}
-
 function checkerTile() {
   return Math.max(2, Math.min(256, (+$("chk-px")?.value || 16) | 0));
-}
-
-function putChecker(cv, moving, fixed, w, h, tile, invert) {
-  tile = Math.max(1, tile | 0);
-  if (!cv || cv.width !== w || cv.height !== h) {
-    cv = document.createElement("canvas");
-    cv.width = w; cv.height = h;
-  }
-  const id = new ImageData(w, h);
-  const d = id.data;
-  const phase = invert ? 1 : 0;
-  for (let y = 0, i = 0, j = 0; y < h; y++) {
-    const ty = ((y / tile) | 0) + phase;
-    for (let x = 0; x < w; x++, i++, j += 4) {
-      const g = ((ty + ((x / tile) | 0)) & 1) ? moving[i] : fixed[i];
-      const v = g <= 0 ? 0 : g >= 1 ? 255 : (g * 255 + 0.5) | 0;
-      d[j] = d[j + 1] = d[j + 2] = v; d[j + 3] = 255;
-    }
-  }
-  cv.getContext("2d").putImageData(id, 0, 0);
-  return cv;
-}
-
-const poseSpr = { gen: -1, tile: -1, mov: null, fix: null, chk: null, chkInv: null };
-// Sprites of the previewed pose (a map click), kept apart from the committed pose's.
-const previewSpr = { gen: -1, tile: -1, mov: null, fix: null, chk: null, chkInv: null };
-const poseSprInv = { gen: -1, tile: -1, mov: null, fix: null, chk: null, chkInv: null };
-
-function poseSprites(pose, cache = poseSpr) {
-  const tile = checkerTile();
-  if (cache.gen !== pose.gen) {
-    cache.mov = putGray(cache.mov, pose.moving_np, pose.ow, pose.oh);
-    cache.fix = putGray(cache.fix, pose.fixed_np, pose.ow, pose.oh);
-    cache.gen = pose.gen;
-    cache.tile = -1;
-  }
-  if (cache.tile !== tile) {
-    cache.chk = putChecker(cache.chk, pose.moving_np, pose.fixed_np, pose.ow, pose.oh, tile, false);
-    cache.chkInv = putChecker(cache.chkInv, pose.moving_np, pose.fixed_np, pose.ow, pose.oh, tile, true);
-    cache.tile = tile;
-  }
-  return cache;
 }
 
 function softMix(now, period) {
@@ -945,9 +1001,10 @@ const state = {
   // the previewed map sample, and the previewed pose on the overlay.
   maps: { shift: null, rs: null }, mapViews: { shift: null, rs: null }, mapDraw: { shift: null, rs: null },
   mapMark: null, preview: null,
-  undo: [], trail: [], trailSel: -1, _restoring: false,
+  swipe: 0.5,  // the swipe view's divider, a fraction of the overlay's width
+  undo: [], redo: [], truth: null, trail: [], trailSel: -1, _restoring: false,
   kpsL: null, kpsR: null, matchJ: null, matchRev: null, matchH: null, inlier: null, matchScore: null, kpSel: null, kpHover: null,
-  n1: 0, n2: 0, poseClimbed: false,
+  n1: 0, n2: 0, poseClimbed: false, poseKeyed: false,
   regView: { z: 1, x: 0, y: 0 },
   trailView: { i0: 0, i1: null },
   rsCenter: null,
@@ -1060,12 +1117,34 @@ function snapshotPose() {
     ffdFrame: $("ffd-frame")?.value || "target",
     gx: +($("ffd-g")?.value || 4),
     group: state.group,
+    climbed: !!state.poseClimbed,
+    keyed: !!state.poseKeyed,
   };
 }
 
+/** Keep the pose so that Undo returns to it. Inside oneUndo, only the first call counts; a stack
+ *  run keeps its own results. */
+let undoHeld = false;
 function pushUndo() {
+  if (undoHeld || stackRun.active) return;
   state.undo.push(snapshotPose());
   if (state.undo.length > 40) state.undo.shift();
+  state.redo = [];
+  syncUndo();
+}
+/** Run fn (several steps, such as Auto) as one step of the undo history. */
+async function oneUndo(fn) {
+  if (undoHeld) return fn();
+  pushUndo();
+  undoHeld = true;
+  try { return await fn(); } finally { undoHeld = false; }
+}
+/** Poses of another image pair (or slice) are not this one's to return to. */
+function clearUndo() { state.undo = []; state.redo = []; syncUndo(); }
+function syncUndo() {
+  const busy = !!job.kind || stackRun.active;
+  $("btn-undo").disabled = busy || !state.undo.length;
+  $("btn-redo").disabled = busy || !state.redo.length;
 }
 
 function restorePose(s) {
@@ -1073,6 +1152,9 @@ function restorePose(s) {
   Object.assign(state.tan, s.tan);
   state.cps = s.cps ? Float32Array.from(s.cps) : null;
   state.cpsGx = s.cpsGx || 0;
+  state.poseClimbed = !!s.climbed;
+  state.poseKeyed = !!s.keyed;
+  markNext();
   if (s.group) setGroup(s.group);
   if ($("ffd") && s.ffd != null) $("ffd").checked = !!s.ffd;
   if ($("ffd-g") && s.gx) $("ffd-g").value = s.gx;
@@ -1085,7 +1167,10 @@ function restorePose(s) {
 function fmtAxis(v) {
   const a = Math.abs(v);
   if (!Number.isFinite(v)) return "—";
-  if (a >= 10000 || (a > 0 && a < 0.01)) return v.toExponential(1);
+  if (a === 0) return "0";
+  if (a < 0.01) return v.toExponential(1);
+  if (a >= 1e6) return `${+(v / 1e6).toPrecision(3)}M`;
+  if (a >= 10000) return `${+(v / 1000).toPrecision(3)}k`;
   if (a >= 100) return v.toFixed(0);
   return v.toFixed(2);
 }
@@ -1105,10 +1190,11 @@ function resetTrailView() {
   drawTrail();
 }
 
+const trailShort = (i) => `step ${i + 1}: ${[state.trail[i].score, state.trail[i].score2].filter(Number.isFinite).map(fmtScore).join(" / ")}`;
 function trailCaption(p, extra = "") {
   if (!p) return "";
-  const bit = (name, v) => (Number.isFinite(v) ? `${name} ${v.toFixed(4)}` : "");
-  const parts = [bit(p.metric || "score", p.score), bit(p.metric2 || "inverse", p.score2)].filter(Boolean);
+  const bit = (name, v) => (Number.isFinite(v) ? `${name} ${fmtScore(v)}` : "");
+  const parts = [bit("score", p.score), bit("inverse", p.score2)].filter(Boolean);
   return `${p.label}  ${parts.join("  ·  ")}${extra}`;
 }
 
@@ -1116,7 +1202,7 @@ function trailRange(vals) {
   let lo = Math.min(...vals), hi = Math.max(...vals);
   if (!(hi > lo)) { hi += 1; lo -= 1; }
   const pad = 0.04 * (hi - lo);
-  return { lo: lo - pad, hi: hi + pad };
+  return { lo: lo >= 0 ? Math.max(0, lo - pad) : lo - pad, hi: hi + pad };  // (no negative axis for scores that have none)
 }
 
 function trailLayout() {
@@ -1137,9 +1223,19 @@ function trailLayout() {
   return { cv, w, h, n, pad, lo, hi, xAt, yAt, i0, i1, name1 };
 }
 
+/** The engine's step labels in words ("GN ×2": a Gauss–Newton step of twice the length). */
+const STEP_NAME = (t) => t.replace(/^GN ×(.+)$/, (_, k) => `refine step ×${k}`).replace(/^grad α=.*$/, "gradient step").replace(/^search$/, "brute force").replace(/^climb (\d+)$/, "cloud step $1");
+
 // Score tab: every recorded pose, newest first; the best forward score is starred.
 let trailListSig = "";
-const fmtScoreRow = (v) => (Math.abs(v) >= 1000 ? v.toFixed(0) : v.toPrecision(5));
+/** A score as people read numbers: whole with separators when large, else four figures or so. */
+function fmtScore(v) {
+  const a = Math.abs(v);
+  if (!Number.isFinite(v)) return "—";
+  if (a >= 1000) return Math.round(v).toLocaleString("en-US");
+  if (a >= 10) return v.toFixed(2);
+  return a > 0 && a < 0.001 ? v.toExponential(2) : v.toFixed(4);
+}
 function drawTrailList() {
   const ol = $("trail-list");
   if (!ol) return;
@@ -1149,14 +1245,14 @@ function drawTrailList() {
   if (sig === trailListSig) return;
   trailListSig = sig;
   if ($("trail-count")) $("trail-count").textContent = n ? `${n}` : "";
-  if (!n) { ol.innerHTML = `<li class="empty">Match, Pose and Search record their poses here.</li>`; return; }
+  if (!n) { ol.innerHTML = `<li class="empty">Every pose found by Match, Refine, the maps and Brute force is listed here. Click one to go back to it.</li>`; return; }
   let best = -1;
   state.trail.forEach((p, i) => { if (Number.isFinite(p.score) && (best < 0 || p.score > state.trail[best].score)) best = i; });
   const esc = (t) => String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
   const rows = [];
   for (let i = n - 1; i >= 0; i--) {
     const p = state.trail[i];
-    const v = [p.score, p.score2].filter(Number.isFinite).map(fmtScoreRow).join(" / ");
+    const v = [p.score, p.score2].filter(Number.isFinite).map(fmtScore).join(" / ");
     const cls = [i === state.trailSel ? "sel" : "", i === best ? "best" : ""].filter(Boolean).join(" ");
     rows.push(`<li data-i="${i}" class="${cls}" title="${esc(trailCaption(p))}"><span class="k">${i + 1}</span><span class="lab">${esc(p.label || "")}</span><span class="v">${v}</span></li>`);
   }
@@ -1215,6 +1311,7 @@ function drawTrail() {
   ctx.beginPath();
   ctx.rect(pad.l, pad.t, w - pad.l - pad.r, h - pad.t - pad.b);
   ctx.clip();
+  const vis2 = state.trail.slice(i0, i1 + 1).some((p) => Number.isFinite(p.score2));
   const strokeSeries = (key, color) => {
     ctx.strokeStyle = color;
     ctx.lineWidth = 1.35;
@@ -1240,6 +1337,15 @@ function drawTrail() {
   };
   strokeSeries("score", "#6a9ec8");
   strokeSeries("score2", "#c9864a");
+  if (vis2) {
+    ctx.textAlign = "right";
+    ctx.textBaseline = "bottom";
+    ctx.font = "11px ui-sans-serif, system-ui";
+    for (const [k, [name, color]] of [["moving onto fixed", "#6a9ec8"], ["fixed onto moving", "#c9864a"]].entries()) {
+      ctx.fillStyle = color;
+      ctx.fillText(name, w - pad.r - 6, h - pad.b - 22 + 15 * k);
+    }
+  }
   dots("score", "#6a9ec8");
   dots("score2", "#c9864a");
   ctx.restore();
@@ -1273,21 +1379,43 @@ function recordTrail(score, label, force, extra) {
     return Math.abs(a - b) / Math.max(Math.abs(a), 1) < 0.005;
   };
   if (!force && last && rel(last.score, score) && rel(last.score2, score2) && rel(last.score3, score3)) return;
-  state.trail.push({ score, score2, score3, metric, metric2, metric3, label, snap: snapshotPose() });
+  state.trail.push({ score, score2, score3, metric, metric2, metric3, label, snap: { ...snapshotPose(), climbed: !!force || !!state.poseClimbed } });
   if (state.trail.length > 240) state.trail.shift();
   state.trailSel = state.trail.length - 1;
   drawTrail();
-  $("flex-meta").textContent = trailCaption(state.trail[state.trailSel]);
+  $("flex-meta").textContent = trailShort(state.trailSel);
 }
 
+// What the Stop button and the page's title say while something runs: the step, how far along it is
+// when it can tell, shaders still compiling, and the time once it is long enough to wonder.
+const TITLE = document.title;
+const busy = { text: "", part: null, compile: "", t0: 0, timer: 0 };
+function showBusy() {
+  const s = busy.t0 ? (performance.now() - busy.t0) / 1000 : 0;
+  const time = s < 2 ? "" : s < 90 ? `${Math.floor(s)} s` : `${Math.floor(s / 60)} min ${Math.floor(s % 60)} s`;
+  const step = stackRun.active ? [stackRun.msg, busy.text].filter(Boolean).join(" · ") : busy.text;
+  const line = [job.stop || stackRun.stop ? "stopping…" : busy.compile || step, time].filter(Boolean).join("  ");
+  $("busy-msg").textContent = line;
+  $("busy").textContent = line;
+  $("btn-stop").style.setProperty("--p", String((stackRun.active ? stackRun.part : busy.part) ?? 0));
+  if (s >= 2) document.title = `${stackRun.active ? stackRun.msg : busy.text} · zcmir`;
+}
 function setBusy(on, msg, kind) {
   if (on) job.stop = false;
   job.kind = on ? (kind || "job") : null;
-  const el = $("busy");
-  if (el) {
-    el.hidden = !on;
-    if (msg) el.textContent = msg;
+  const running = on || stackRun.active;
+  busy.part = null;
+  busy.text = on ? msg || "" : "";
+  if (running && !busy.timer) { busy.t0 = performance.now(); busy.timer = setInterval(showBusy, 250); }
+  if (!running && busy.timer) {
+    clearInterval(busy.timer);
+    // a long step that ends while the page is in the background leaves a mark on its tab
+    const away = document.hidden && performance.now() - busy.t0 > 5000;
+    document.title = away ? `✓ done · ${TITLE}` : TITLE;
+    Object.assign(busy, { timer: 0, t0: 0 });
   }
+  $("busy").hidden = !running;
+  if (running) showBusy();
   // The controls stay locked for a whole stack run, between its jobs too.
   const ui = on || stackRun.active;
   const cancel = $("btn-cancel");
@@ -1296,12 +1424,13 @@ function setBusy(on, msg, kind) {
   if (stop) { stop.disabled = !ui; stop.hidden = !ui; }
   if ($("btn-auto")) $("btn-auto").hidden = ui;
   if ($("btn-stack-run")) $("btn-stack-run").hidden = ui;
-  if ($("busy-msg")) $("busy-msg").textContent = ui ? (stackRun.active ? `${stackRun.msg || ""} ${on ? msg || "" : ""}` : msg || "") : "";
   for (const id of ["btn-auto", "btn-run", "btn-refit", "btn-grad", "btn-hho-align", "btn-open-left", "btn-open-right",
-    "btn-stack-left", "btn-stack-right", "btn-slice-kp", "btn-slice-carry", "btn-stack-from", "btn-slice-prev", "btn-slice-next", "preset"]) {
+    "btn-stack-left", "btn-stack-right", "btn-slice-kp", "btn-slice-carry", "btn-stack-from", "btn-slice-prev", "btn-slice-next", "preset",
+    "btn-swap", "btn-ident", "btn-snap", "btn-export-png", "btn-export-tif", "btn-export-warp", "btn-export-json", "btn-empty-left", "btn-empty-right", "btn-empty-example"]) {
     const b = $(id);
     if (b) b.disabled = ui;
   }
+  syncUndo();
   const match = $("btn-rematch");
   if (match) {
     match.disabled = ui || !state.n1;
@@ -1311,10 +1440,11 @@ function setBusy(on, msg, kind) {
 }
 
 function markNext() {
-  const step = !state.n1 ? "detect"
+  const step = state.poseClimbed ? ""
+    : !state.n1 ? "detect"
     : !state.matchJ ? "match"
-    : !state.poseClimbed ? "climb"
-    : "search";
+    : state.left && state.right ? "climb"
+    : "";  // registered: brute force is an option, not the next thing to do
   const done = { detect: !!state.n1, match: !!state.matchJ, climb: !!state.poseClimbed, search: false };
   document.querySelectorAll("[data-step]").forEach((el) => {
     el.classList.toggle("is-next", el.dataset.step === step && !!(state.left && state.right));
@@ -1329,25 +1459,18 @@ function markAuto(step) {
 }
 markNext();
 
-/** The pose in words, for the Pose card: scale, rotation, shift (fixed pixels). */
-function poseBrief(H) {
-  const s = Math.abs(H[8]) > 1e-12 ? H[8] : 1;
-  const a = H[0] / s, b = H[1] / s, c = H[3] / s, d = H[4] / s;
-  const ang = Math.atan2(c - b, a + d) * (180 / Math.PI);
-  const persp = Math.abs(H[6] / s) + Math.abs(H[7] / s) > 1e-7 ? " · perspective" : "";
-  return `scale ${Math.sqrt(Math.abs(a * d - b * c)).toFixed(3)} · rot ${ang >= 0 ? "+" : ""}${ang.toFixed(2)}° · shift ${(H[2] / s).toFixed(1)}, ${(H[5] / s).toFixed(1)}${persp}`;
-}
-
-async function fileToRgba(file, crop) {
-  const bmp = await createImageBitmap(file);
-  const c = document.createElement("canvas");
-  c.width = bmp.width; c.height = bmp.height;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(bmp, 0, 0);
-  const im = ctx.getImageData(0, 0, bmp.width, bmp.height);
-  const out = crop ? cropSpecimen(im.data, im.width, im.height) : { rgba: im.data, w: im.width, h: im.height };
-  out.name = file.name;
-  return out;
+/** The pose in words: scale, rotation (degrees), and how far the moving image's centre moves. */
+function poseWords(H, w, h) {
+  const x = (w + 1) / 2, y = (h + 1) / 2;
+  const [X, Y] = mapPts(H, [[x, y]])[0];
+  // the local linear part at the centre, so perspective does not skew it
+  const z = H[6] * x + H[7] * y + H[8];
+  const a = (H[0] - X * H[6]) / z, b = (H[1] - X * H[7]) / z, c = (H[3] - Y * H[6]) / z, d = (H[4] - Y * H[7]) / z;
+  const q = a * a + b * b + c * c + d * d, det = a * d - b * c, r = Math.sqrt(Math.max(0, q * q - 4 * det * det));
+  return {
+    scale: Math.sqrt(Math.abs(det)), rot: Math.atan2(c - b, a + d) * (180 / Math.PI), dx: X - x, dy: Y - y,
+    stretch: Math.sqrt((q + r) / Math.max(q - r, 1e-12)), mirrored: det < 0,
+  };
 }
 
 function withTimeout(p, ms, msg) {
@@ -1372,9 +1495,10 @@ async function main() {
   chip("booting…");
   log("booting…  origin " + location.origin + "  secure=" + window.isSecureContext);
   if (!window.isSecureContext) {
-    throw new Error("WebGPU needs a secure origin. Open http://127.0.0.1:4174/ (npm run dev).");
+    throw new Error("WebGPU needs a secure page: open this over https, or on http://127.0.0.1.");
   }
-  if (!navigator.gpu) throw new Error("WebGPU is not available in this browser.");
+  if (!navigator.gpu) throw new Error("This browser has no WebGPU. Use Chrome or Edge 137 or newer, on a computer or an Android phone.");
+  if (typeof WebAssembly.Suspending !== "function") throw new Error("This browser lacks WebAssembly JS Promise Integration. Use Chrome or Edge 137 or newer, on a computer or an Android phone.");
   chip("loading zcmir…");
   log("loading zcmir…");
   zc = await withTimeout(
@@ -1383,7 +1507,17 @@ async function main() {
     "Timed out creating the zcmir engine",
   );
   $("adapter").textContent = zc.state.info || "gpu";
-  zc.device.addEventListener("uncapturederror", (ev) => log("GPU: " + ev.error.message));
+  zc.device.addEventListener("uncapturederror", (ev) => fail(new Error(ev.error.message), "GPU error"));
+  // The system can take the GPU away (a driver reset, a phone putting the tab to sleep): nothing
+  // works after that until the page opens a new device.
+  zc.device.lost.then((info) => {
+    if (info.reason === "destroyed") return;
+    log(`GPU device lost: ${info.message}`);
+    notify("The GPU was reset, and this page lost its images and results. Reload to go on.", { kind: "error", key: "lost", action: { label: "Reload", run: () => location.reload() } });
+  });
+  // The largest image: its biggest buffer on the device is the pose canvas at 20 bytes a pixel, and
+  // a turned pair's canvas is about twice the image.
+  const maxPx = Math.floor(Math.min(zc.device.limits.maxStorageBufferBindingSize, zc.device.limits.maxBufferSize) / 20 / 2.2);
   const f16Avail = zc.device.features.has("shader-f16");
   const halfEl = $("half");
   const halfLab = $("half-lab");
@@ -1426,7 +1560,7 @@ async function main() {
       clahe: !!$("clahe")?.checked, clahe_grid: 4, clahe_bins: 64,
       band: !!$("band")?.checked, bp_fine: num("bp-fine", 1) || 1, bp_coarse: num("bp-coarse", 6) || 6, invert: !!$("invert")?.checked,
       half: !!$("half")?.checked, fft_sizes: $("fft-compact")?.checked ? "compact" : "ladder",
-      detector: posGiftOn() ? "pos_gift" : "gls_mift",
+      detector: posGiftOn() ? "pos_gift" : "gls_mift", work_size: int("work-size", 0),
       n_octaves: int("d-n_octaves", N_OCTAVES), max_points: int("d-max_points", MAX_POINTS), min_contrast: num("d-min_contrast", MIN_CONTRAST),
       tau: num("d-tau", TAU), radius: num("d-radius", RADIUS), nt: num("d-nt", 0),
       auto_nt: $("opt-nt") ? !!$("opt-nt").checked : true, second_ori: $("opt-second") ? !!$("opt-second").checked : true,
@@ -1465,16 +1599,83 @@ async function main() {
       setCpsNow();
     });
   }
-  /** The engine's keypoints (4 floats each) as the rows the views use: [x, y, score, scale]. */
-  /** Keypoint rows x, y, score, scale, then the descriptor frame: direction (radians), radius (px). */
-  function kpRows(a, fr) {
+  /** The inlier distance in fixed-image pixels: the setting is in pixels of the images the keypoint
+   *  steps worked on, which a working size makes larger (state.pxScale of the image's). */
+  const inlierPx = () => (+$("d-inlier_px").value || INLIER_PX) * (state.pxScale || 1);
+  /** The engine's keypoints (4 floats each) as the rows the views use: [x, y, score, scale], to which
+   *  loadFrames adds the descriptor frame: direction (radians), radius (px). */
+  function kpRows(a) {
     const o = [];
-    for (let i = 0, j = 0; i + 3 < a.length; i += 4, j += 2) o.push([a[i], a[i + 1], a[i + 2], a[i + 3], fr[j], fr[j + 1]]);
+    for (let i = 0; i + 3 < a.length; i += 4) o.push([a[i], a[i + 1], a[i + 2], a[i + 3]]);
     return o;
   }
-  /** An overlay from the engine as the pose record the drawing code takes. */
-  function poseFromOverlay(ov) {
-    return { ox: ov.ox, oy: ov.oy, ow: ov.ow, oh: ov.oh, Hc: ov.Hc, moving_np: ov.moving, fixed_np: ov.fixed, gen: ++poseGen };
+  /** The keypoints' descriptor frames, which only a picked keypoint's patch needs: read when one is
+   *  picked, or once the app has been idle for a moment. */
+  let frameTimer = 0;
+  function framesSoon() {
+    clearTimeout(frameTimer);
+    frameTimer = setTimeout(() => { if (job.kind || stackRun.active || gpuBusy) framesSoon(); else loadFrames().catch((e) => log(e.stack || e)); }, 500);
+  }
+  async function loadFrames() {
+    for (const [side, rows] of [[0, state.kpsL], [1, state.kpsR]]) {
+      if (!rows?.length || rows[0].length > 4) continue;
+      const fr = await zc.keypointFrames(side);
+      if (fr.length < 2 * rows.length || rows !== (side ? state.kpsR : state.kpsL)) return;  // (other keypoints by now)
+      for (let i = 0; i < rows.length; i++) rows[i].push(fr[2 * i], fr[2 * i + 1]);
+    }
+  }
+  /** The matches' descriptor similarities, for the lines colored by strength. */
+  async function loadStrengths() {
+    if (!state.matchJ || state.matchScore || $("kp-line-color").value !== "score") return;
+    const of = state.matchJ, v = await zc.matchScores();
+    if (of !== state.matchJ) return;
+    state.matchScore = v;
+    state._scoreRange = matchScoreRange();
+  }
+  /** The overlay at H as the drawing code takes it: the pose's canvas (offset, size) and a base
+   *  layer of all of it at about the pane's resolution. `take` turns it into the record, writing
+   *  into the canvases of `old`, a record it replaces. */
+  async function overlayAt(H, inverse = false) {
+    const c = await zcDo(() => zc.canvas(H, { inverse }));
+    const cv = $("cv-reg"), dpr = devicePixelRatio || 1;
+    const want = Math.min(OVERLAY_PX, Math.max(OVERLAY_PX / 6, 1.5 * cv.clientWidth * cv.clientHeight * dpr * dpr));
+    const k = c.ow * c.oh <= OVERLAY_PX ? 1 : Math.ceil(Math.sqrt((c.ow * c.oh) / want));
+    const win = { x0: 0, y0: 0, w: Math.ceil(c.ow / k), h: Math.ceil(c.oh / k), k };
+    const v = await zc.overlayView(H, win, { inverse });
+    return {
+      take: (old = null) => ({
+        ox: c.ox, oy: c.oy, ow: c.ow, oh: c.oh, H: Float64Array.from(H), inverse, detail: null, asked: "",
+        base: { ...win, mov: toCanvas(v.moving, win.w, win.h, old?.base.mov), fix: toCanvas(v.fixed, win.w, win.h, old?.base.fix) },
+      }),
+    };
+  }
+  /** Zoomed in past the base layer's resolution: the visible part of the canvas at the screen's own,
+   *  once the view rests. */
+  let detailTimer = 0;
+  function askDetail(pose, view, rw, rh, dpr) {
+    const k = Math.max(1, Math.floor(1 / (view.s * dpr)));
+    if (k >= pose.base.k) return;
+    const x0 = Math.max(0, Math.floor(-view.ox / view.s)), y0 = Math.max(0, Math.floor(-view.oy / view.s));
+    const x1 = Math.min(pose.ow, Math.ceil((rw - view.ox) / view.s)), y1 = Math.min(pose.oh, Math.ceil((rh - view.oy) / view.s));
+    if (x1 <= x0 || y1 <= y0) return;
+    const d = pose.detail;
+    if (d && d.k === k && d.x0 <= x0 && d.y0 <= y0 && d.x0 + d.w * k >= x1 && d.y0 + d.h * k >= y1) return;
+    const key = [k, x0, y0, x1, y1].join();
+    if (pose.asked === key) return;
+    pose.asked = key;
+    clearTimeout(detailTimer);
+    detailTimer = setTimeout(async () => {
+      if (job.kind || gpuBusy) { pose.asked = ""; return; }  // the next repaint asks again
+      // a quarter of the view around it, so a short pan stays sharp
+      const mx = (x1 - x0) >> 2, my = (y1 - y0) >> 2;
+      const ax = Math.max(0, x0 - mx), ay = Math.max(0, y0 - my);
+      const win = { x0: ax, y0: ay, w: Math.ceil((Math.min(pose.ow, x1 + mx) - ax) / k), h: Math.ceil((Math.min(pose.oh, y1 + my) - ay) / k), k };
+      try {
+        const v = await zc.overlayView(pose.H, win, { inverse: pose.inverse });
+        pose.detail = { ...win, mov: toCanvas(v.moving, win.w, win.h), fix: toCanvas(v.fixed, win.w, win.h) };
+        paintReg();
+      } catch (e) { log(e.stack || e); }
+    }, 120);
   }
   /** Progress from engine operations: log lines, committed poses (the trail), search views. */
   function onZcEvent(ev) {
@@ -1482,6 +1683,8 @@ async function main() {
       log(ev.text);
       const m = /^kps \d+\/\d+\s+threshold ([\d.e+-]+) \/ ([\d.e+-]+)/.exec(ev.text);
       if (m && $("opt-nt")?.checked && $("d-nt")) $("d-nt").value = (+m[2]).toPrecision(3);
+      const at = /^keypoints at (.+)$/.exec(ev.text);
+      if (at) state.workedAt = at[1];
       return;
     }
     if (ev.kind === "trail" || ev.kind === "pose") {
@@ -1491,8 +1694,14 @@ async function main() {
       if (ev.cps && $("ffd")?.checked && state.cps && ev.cps.length === state.cps.length) state.cps = Float32Array.from(ev.cps);
       writeH(state.H0);
       if (ev.kind === "trail") {
-        recordTrail(ev.fwd, ev.label, true, invOn() && ev.inv != null ? { metric: "SMI", score2: ev.inv, metric2: "inverse" } : { metric: "SMI" });
+        recordTrail(ev.fwd, STEP_NAME(ev.label), true, invOn() && ev.inv != null ? { metric: "SMI", score2: ev.inv, metric2: "inverse" } : { metric: "SMI" });
       }
+      return;
+    }
+    if (ev.kind === "progress") {
+      busy.part = ev.done / ev.total;
+      busy.text = job.kind === "sweep" ? (ev.done < ev.total ? `maps ${ev.done.toLocaleString("en-US")} / ${ev.total.toLocaleString("en-US")}` : "refining the best…") : `step ${ev.done} / ${ev.total}`;
+      showBusy();
       return;
     }
     if (ev.kind === "sweep") {
@@ -1533,7 +1742,7 @@ async function main() {
       showImages();
       drawTrail();
       drawCbar();
-      if (state.pose) applyWarp(false);
+      if (state.pose) paintReg();
       if (state.maps.shift) renderMaps();
       else if (state.left && state.right && mapDockOn()) refreshMap(false);
       if (popDockOn() && state.left && state.right) refreshTiles(currentH());
@@ -1548,7 +1757,7 @@ async function main() {
       showImages();
       drawTrail();
       drawCbar();
-      if (state.pose) applyWarp(false);
+      if (state.pose) paintReg();
       if (state.maps.shift) renderMaps();
       if (popDockOn() && state.left && state.right) refreshTiles(currentH());
       if (state.swarmHist) drawSwarm();
@@ -1569,22 +1778,34 @@ async function main() {
     parent: document.querySelector(".stagewrap"), prop: "--rail-w",
     axis: "x", fromEnd: true, min: 240, minOther: 280, unit: "px", ondrag: relayout,
   });
-  $("btn-undo").onclick = () => {
-    const s = state.undo.pop();
-    if (s) { restorePose(s); applyFfd(); applyWarp(true); }
+  const step = (take, keep) => {
+    if (job.kind || stackRun.active) return;
+    const s = state[take].pop();
+    if (!s) return;
+    state[keep].push(snapshotPose());
+    restorePose(s);
+    poseFrom = take;
+    applyFfd();
+    syncUndo();
+    applyWarp(true);
   };
+  const undo = () => step("undo", "redo"), redo = () => step("redo", "undo");
+  $("btn-undo").onclick = undo;
+  $("btn-redo").onclick = redo;
 
-  let warpTimer = 0, mapTimer = 0, flicker = true, flickRaf = 0, poseGen = 0;
+  let warpTimer = 0, mapTimer = 0, flicker = true, flickRaf = 0, painted = 0;
   const scheduleWarp = () => { clearTimeout(warpTimer); warpTimer = setTimeout(() => applyWarp(false), 40); };
   const scheduleMap = () => { clearTimeout(mapTimer); mapTimer = setTimeout(() => refreshMap(true), 220); };
   let gpuBusy = false;
-  let gpuPend = { warp: false, map: false, pin: false, trail: false };
+  const NOTHING = { warp: false, map: false, pin: false, trail: false, force: false };
+  let gpuPend = { ...NOTHING };
   let gpuWait = [];
   function requestGpu(opts = {}) {
     if (opts.warp) gpuPend.warp = true;
     if (opts.map) gpuPend.map = true;
     if (opts.pin) gpuPend.pin = true;
     if (opts.trail) gpuPend.trail = true;
+    if (opts.force) gpuPend.force = true;
     const p = new Promise((resolve, reject) => gpuWait.push({ resolve, reject }));
     pumpGpu();
     return p;
@@ -1595,15 +1816,15 @@ async function main() {
     try {
       while (gpuPend.warp || gpuPend.map) {
         const job = gpuPend;
-        gpuPend = { warp: false, map: false, pin: false, trail: false };
+        gpuPend = { ...NOTHING };
         if (job.warp) await applyWarpUnlocked(job.trail);
         if (gpuPend.warp) continue;
         if (job.map || gpuPend.map) {
-          const pin = job.pin || gpuPend.pin;
+          const pin = job.pin || gpuPend.pin, force = job.force || gpuPend.force;
           gpuPend.map = false;
           gpuPend.pin = false;
           if (gpuPend.warp) continue;
-          await refreshMapUnlocked(pin);
+          await refreshMapUnlocked(pin, force);
         }
       }
       const w = gpuWait.splice(0);
@@ -1642,25 +1863,27 @@ async function main() {
       flickRaf = requestAnimationFrame(tick);
       const mode = $("reg-mode").value;
       if (!state.pose || !flickerModes.has(mode)) return;
-      if (mode === "flicker") flicker = ((now / flickPeriod()) | 0) % 2 === 0;
+      if (mode === "flicker") {
+        // repaint only when the image changes
+        const on = ((now / flickPeriod()) | 0) % 2 === 0;
+        if (on === flicker) return;
+        flicker = on;
+      } else if (now - painted < 30) return;  // a slow fade looks the same at 30 frames a second
       paintReg(now);
     };
     flickRaf = requestAnimationFrame(tick);
   };
+  // no fading for someone who asked their system for less motion
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) $("reg-mode").value = "blend";
   armFlicker();
   $("flick-ms").onchange = armFlicker;
   if ($("chk-px")) {
     $("chk-px").oninput = () => {
       const t = +$("chk-px").value;
-      if (!Number.isFinite(t) || t < 2) return;
-      poseSpr.tile = -1;
-      poseSprInv.tile = -1;
-      if (state.pose) paintReg();
+      if (Number.isFinite(t) && t >= 2 && state.pose) paintReg();
     };
     $("chk-px").onchange = () => {
       $("chk-px").value = String(checkerTile());
-      poseSpr.tile = -1;
-      poseSprInv.tile = -1;
       if (state.pose) paintReg();
     };
   }
@@ -1673,9 +1896,9 @@ async function main() {
   if (describeBox) for (const [k, v, lo, hi, st, tip, name] of DESCRIBE) {
     describeBox.insertAdjacentHTML("beforeend", `<div><label title="${tip}">${name || k}</label><input type="number" id="d-${k}" value="${v}" min="${lo}" max="${hi}" step="${st}"></div>`);
   }
-  const matchBox = $("match");
+  const matchBoxes = { inlier_px: "match", n_trials: "match-adv", seed: "match-adv" };  // (the others are limits)
   for (const [k, v, lo, hi, st, tip, name] of MATCH) {
-    matchBox.insertAdjacentHTML("beforeend", `<div><label title="${tip}">${name || k}</label><input type="number" id="d-${k}" value="${v}" min="${lo}" max="${hi}" step="${st}"></div>`);
+    $(matchBoxes[k] || "match-limits").insertAdjacentHTML("beforeend", `<div><label title="${tip}">${name || k}</label><input type="number" id="d-${k}" value="${v}" min="${lo}" max="${hi}" step="${st}"></div>`);
   }
   const fieldsInto = (box, list) => {
     if (box) for (const [k, v, lo, hi, st, tip, name] of list) {
@@ -1729,12 +1952,12 @@ async function main() {
     const vis = visMask();
     state._vis = vis;
     if (state.left) {
-      state._viewL = fitDraw($("cv-left"), state.left.rgba, state.left.w, state.left.h);
+      state._viewL = fitDraw($("cv-left"), state.left);
       $("meta-left").textContent = `${state.left.w}×${state.left.h}`;
       paintKps($("cv-left"), state._viewL, state.kpsL, "L", vis.L);
     }
     if (state.right) {
-      state._viewR = fitDraw($("cv-right"), state.right.rgba, state.right.w, state.right.h);
+      state._viewR = fitDraw($("cv-right"), state.right);
       $("meta-right").textContent = `${state.right.w}×${state.right.h}`;
       paintKps($("cv-right"), state._viewR, state.kpsR, "R", vis.R);
     }
@@ -1744,16 +1967,23 @@ async function main() {
     drawKpPatch(state.kpSel);
   }
 
+  /** The preprocessed pixels around a keypoint that its patch reads (the disk's square, turned). */
+  async function patchPixels(side, img, kp) {
+    const half = Math.ceil(kp[5] * Math.SQRT2) + 2;
+    const x0 = Math.max(0, Math.floor(kp[0] - 1 - half)), y0 = Math.max(0, Math.floor(kp[1] - 1 - half));
+    const w = Math.min(img.w, Math.ceil(kp[0] - 1 + half) + 1) - x0, h = Math.min(img.h, Math.ceil(kp[1] - 1 + half) + 1) - y0;
+    return { x0, y0, w, h, rgba: await zc.workView(side, { x0, y0, w, h }) };
+  }
   /** A keypoint's descriptor patch: the disk it reads (kp[5] px), turned so the direction the
    *  descriptor starts from (kp[4]) points up, bilinear; the image outside the disk dimmed. */
-  function blitPatch(cv, img, kp) {
+  function blitPatch(cv, px, kp) {
     const rad = kp[5], th = kp[4];
     const c = Math.cos(th), s = Math.sin(th);
-    const cx = kp[0] - 1, cy = kp[1] - 1;
+    const cx = kp[0] - 1 - px.x0, cy = kp[1] - 1 - px.y0;
     const ctx = cv.getContext("2d");
     const N = cv.width;
     const id = ctx.createImageData(N, N);
-    const src = img.rgba, sw = img.w, sh = img.h;
+    const src = px.rgba, sw = px.w, sh = px.h;
     const at = (x, y, k) => src[(y * sw + x) * 4 + k];
     for (let y = 0; y < N; y++) {
       const py = ((y + 0.5) / N * 2 - 1) * rad;
@@ -1784,26 +2014,37 @@ async function main() {
   }
 
   /** The picked keypoint's patch and its match's, each in its descriptor's frame. */
-  function drawKpPatch(sel) {
+  let patchShown = null, patchSeq = 0;
+  async function drawKpPatch(sel) {
     const box = $("kp-patch");
     if (!box) return;
-    if (!sel) { box.hidden = true; return; }
+    const seq = ++patchSeq;
+    if (!sel) { box.hidden = true; patchShown = null; return; }
     const iL = sel.side === "L" ? sel.i : sel.pair;
     const iR = sel.side === "R" ? sel.i : sel.pair;
-    const deg = (t) => `${Math.round((((t * 180 / Math.PI) % 360) + 540) % 360 - 180)}°`;
-    const col = (key, img, kps, i, name) => {
-      const kp = i >= 0 && img?.rgba ? kps?.[i] : null;
-      $(`patch-col-${key}`).hidden = !kp;
-      if (!kp) return false;
-      blitPatch($(`cv-patch-${key}`), img, kp);
-      $(`patch-sub-${key}`).textContent = `${name} #${i}
-×${kpScale(kp)} · ${deg(kp[4])}`;
-      return true;
-    };
-    const any = col("l", state.left, state.kpsL, iL, "moving") | col("r", state.right, state.kpsR, iR, "fixed");
-    if (!any) { box.hidden = true; return; }
-    $("patch-meta").textContent = iL < 0 || iR < 0 ? "unmatched" : state.inlier?.[iL] ? "inlier" : "outlier";
-    box.hidden = false;
+    const kL = iL >= 0 ? state.kpsL?.[iL] : null, kR = iR >= 0 ? state.kpsR?.[iR] : null;
+    if (!kL && !kR) { box.hidden = true; patchShown = null; return; }
+    const setMeta = () => { $("patch-meta").textContent = iL < 0 || iR < 0 ? "unmatched" : state.inlier?.[iL] ? "inlier" : "outlier"; };
+    // (repaints call this again with the same keypoints and images)
+    const views = [state.left?.view, state.right?.view];
+    if (patchShown && patchShown.kL === kL && patchShown.kR === kR && patchShown.views.every((v, k) => v === views[k])) { setMeta(); return; }
+    try {
+      await loadFrames();
+      if (seq !== patchSeq || (kL || kR).length < 6) return;
+      const pL = kL && state.left ? await patchPixels(0, state.left, kL) : null;
+      const pR = kR && state.right ? await patchPixels(1, state.right, kR) : null;
+      if (seq !== patchSeq) return;
+      const deg = (t) => `${Math.round((((t * 180 / Math.PI) % 360) + 540) % 360 - 180)}°`;
+      for (const [key, px, kp, i, name] of [["l", pL, kL, iL, "moving"], ["r", pR, kR, iR, "fixed"]]) {
+        $(`patch-col-${key}`).hidden = !px;
+        if (!px) continue;
+        blitPatch($(`cv-patch-${key}`), px, kp);
+        $(`patch-sub-${key}`).textContent = `${name} #${i}\n×${kpScale(kp)} · ${deg(kp[4])}`;
+      }
+      patchShown = { kL, kR, views };
+      setMeta();
+      box.hidden = false;
+    } catch (e) { log(e.stack || e); }
   }
 
   function invOn() { return !!$("sym")?.checked; }
@@ -1823,21 +2064,21 @@ async function main() {
     if (base && currentH().some((v, i) => Math.abs(v - base[i]) > 1e-12)) {
       state.preview = null;
       state.mapMark = null;
+      syncPreviewBar();
       renderMaps();
     }
     try {
       const H = Float64Array.from(currentH());
       applyFfd();
       writeH(H);
-      const ov = await zc.overlay(H);
+      const ov = await overlayAt(H);
       if (gpuPend.warp) return;
-      const pose = poseFromOverlay(ov);
-      state.pose = pose;
+      state.pose = ov.take(state.pose);
       let zInv = null;
       if (showInv()) {
-        const inv = poseFromOverlay(await zc.overlay(H, { inverse: true }));
+        const inv = await overlayAt(H, true);
         if (gpuPend.warp) return;
-        state.poseInv = inv;
+        state.poseInv = inv.take(state.poseInv);
       } else state.poseInv = null;
       paintReg();
       // The status line's nS is the forward score (NCC for NCC); the inverse and mean follow.
@@ -1846,22 +2087,52 @@ async function main() {
       const z = sc.fwd;
       state._ns = z;
       if (invOn() && $("metric").value !== "NCC") zInv = { fwd: sc.fwd, inv: sc.inv, mean: sc.mean };
-      const base = state._ns0;
-      const d = base != null && base > 0 ? `  ${(z / base).toFixed(2)}×` : "";
-      const invNote = zInv ? `  inverse ${fmtScore(zInv.inv)}  mean ${fmtScore(zInv.mean)}` : "";
-      $("live").textContent = `${scoreName()} nS ${fmtScore(z)}${d}${invNote}`;
-      const rp = $("res-pose");
-      if (rp) {
-        rp.textContent = base != null && base > 0 ? `${(z / base).toFixed(1)}×` : fmtScore(z);
-        rp.title = `${scoreName()} ${fmtScore(z)}${base > 0 ? ` (${(z / base).toFixed(2)}× the identity's)` : ""}`;
-      }
-      $("sum-h").textContent = poseBrief(H);
-      $("sum-h").title = summary(H);
+      const base = zInv ? state._ns0?.mean : state._ns0?.fwd, score = zInv ? zInv.mean : z;
+      state.now = { score, fwd: z, inv: zInv ? zInv.inv : null, gain: base > 0 ? score / base : null };
+      syncResult(H);
       if (trail) {
-        if (zInv) recordTrail(zInv.fwd, "SMI", false, { metric: "SMI", score2: zInv.inv, metric2: "inverse" });
-        else recordTrail(z, $("metric").value, false, { metric: $("metric").value === "NCC" ? "NCC" : "dest nS" });
+        recordTrail(z, poseFrom, false, { metric: scoreName(), score2: zInv ? zInv.inv : null, metric2: "inverse" });
+        poseFrom = "pose";
       }
     } catch (e) { log(e.stack || e); }
+  }
+
+  /** Where the pose on screen came from: the label of the next one recorded in the list of poses, and
+   *  whether the pose is refined and whether it is the keypoints' (so that their count speaks for it). */
+  let poseFrom = "pose";
+  const ORIGIN = { match: [false, true], refit: [false, true], refined: [true], "brute force": [true, false] };
+  const from = (what) => {
+    poseFrom = what;
+    const [refined, keyed = state.poseKeyed] = ORIGIN[what] || [false, false];
+    Object.assign(state, { poseClimbed: refined, poseKeyed: keyed });
+    markNext();
+  };
+
+  /** The result: the pose in words, whether to trust it, and the score; the status bar's line too. */
+  function syncResult(H = currentH()) {
+    if (!state.left || !state.right) return;
+    const p = poseWords(H, state.left.w, state.left.h), sign = (v, n) => `${v < 0 ? "−" : "+"}${Math.abs(v).toFixed(n)}`;
+    $("res-scale").textContent = `×${p.scale.toFixed(3)}`;
+    $("res-rot").textContent = `${sign(p.rot, 2)}°`;
+    $("res-move").textContent = `${sign(p.dx, 1)}, ${sign(p.dy, 1)} px`;
+    $("sum-h").title = summary(H);
+    const c = state.consensus, kp = state.poseKeyed && state.matchJ && c;
+    const untouched = !kp && !state.poseClimbed && identityH().every((v, i) => v === H[i]);
+    const [cls, text] = kp && c.weak ? ["check", "check the overlay"] : state.poseClimbed ? ["ok", "registered"]
+      : kp ? ["", "matched, not refined"] : ["", untouched ? "not registered yet" : "set by hand"];
+    $("res-verdict").textContent = text;
+    $("res-verdict").className = `verdict ${cls}`;
+    const s = state.now, off = truthError(H);
+    $("res-pose").textContent = !s || untouched ? "" : s.gain ? `${s.gain.toFixed(1)}×` : fmtScore(s.score);
+    $("res-pose").title = s?.gain ? "the score against the unregistered images'" : "the score";
+    const bits = [];
+    if (s) bits.push(`score ${fmtScore(s.score)}${s.gain && !untouched ? `, ${s.gain.toFixed(s.gain < 10 ? 1 : 0)}× the unregistered images'` : ""}`);
+    if (kp) bits.push(`${c.agree.toLocaleString("en-US")} of ${c.of.toLocaleString("en-US")} keypoints agree`);
+    if (p.mirrored) bits.push("mirrored");
+    else if (p.stretch > 1.02) bits.push(`stretched ${((p.stretch - 1) * 100).toFixed(0)}%`);
+    if (off != null) bits.push(`${off < 1000 ? off.toFixed(2) : off.toFixed(0)} px from the example's true pose`);
+    $("res-note").textContent = bits.join(" · ");
+    $("live").textContent = s ? `${scoreName()} score ${fmtScore(s.score)}${s.inv != null ? `  (moving onto fixed ${fmtScore(s.fwd)}, fixed onto moving ${fmtScore(s.inv)})` : ""}` : "";
   }
 
   function applyWarp(doMap) {
@@ -1879,6 +2150,8 @@ async function main() {
     const ctx = cv.getContext("2d");
     const dpr = devicePixelRatio || 1;
     const rw = cv.clientWidth, rh = cv.clientHeight;
+    if (!rw || !rh) return;  // the overlay is not on screen
+    painted = now;
     const H = prev ? prev.H : currentH();
     const view = inv
       ? overlayView(cv, pose, H, overlayBoxInv(pose, H))
@@ -1887,7 +2160,13 @@ async function main() {
     if (cv.width !== tw || cv.height !== th) { cv.width = tw; cv.height = th; }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#0c0c0c"; ctx.fillRect(0, 0, rw, rh);
-    drawOverlay(ctx, pose, poseSprites(pose, prev ? previewSpr : inv ? poseSprInv : poseSpr), view, now);
+    const how = { mix: softMix(now, flickPeriod()), moving: flicker, tile: checkerTile(), dpr, split: state.swipe * rw };
+    drawLayer(ctx, pose.base, view, mode, how);
+    if (pose.base.k > 1) {
+      // (a detail layer coarser than the base is left over from a closer look)
+      if (pose.detail && view.s * dpr * pose.base.k > 1) drawLayer(ctx, pose.detail, view, mode, how);
+      askDetail(pose, view, rw, rh, dpr);
+    }
     if (inv) {
       state._view = view;
       state._dst = [];
@@ -1899,34 +2178,35 @@ async function main() {
       } else state._rsView = null;
     } else drawHandles(view, pose, H);
     if (prev) drawPreviewNote(ctx, view, pose);
+    if (mode === "swipe") drawDivider(ctx, state.swipe * rw, rw, rh);
   }
 
-  function drawOverlay(ctx, pose, spr, view, now) {
-    const s = view.s, ox = view.ox, oy = view.oy;
-    const dw = pose.ow * s, dh = pose.oh * s;
-    const mode = $("reg-mode").value;
-    ctx.imageSmoothingEnabled = false;
-    if (mode === "soft") {
-      const mix = softMix(now, flickPeriod());
-      ctx.drawImage(spr.fix, ox, oy, dw, dh);
-      ctx.globalAlpha = mix;
-      ctx.drawImage(spr.mov, ox, oy, dw, dh);
-      ctx.globalAlpha = 1;
-    } else if (mode === "flicker") {
-      ctx.drawImage(flicker ? spr.mov : spr.fix, ox, oy, dw, dh);
-    } else if (mode === "blend") {
-      ctx.drawImage(spr.fix, ox, oy, dw, dh);
-      ctx.globalAlpha = 0.45;
-      ctx.drawImage(spr.mov, ox, oy, dw, dh);
-      ctx.globalAlpha = 1;
-    } else if (mode === "checker") {
-      ctx.drawImage(spr.chk, ox, oy, dw, dh);
-    } else if (mode === "fixed") {
-      ctx.drawImage(spr.fix, ox, oy, dw, dh);
-    } else {
-      ctx.drawImage(spr.mov, ox, oy, dw, dh);
+  /** The swipe view's divider, with each side's name by it. */
+  function drawDivider(ctx, x, w, h) {
+    ctx.save();
+    ctx.fillStyle = "rgba(0, 0, 0, .5)";
+    ctx.fillRect(x - 1.5, 0, 3, h);
+    ctx.fillStyle = "#e8c77e";
+    ctx.fillRect(x - 0.5, 0, 1, h);
+    ctx.beginPath(); ctx.arc(x, h / 2, 13, 0, 6.2832);
+    ctx.fillStyle = "#1c1c1f"; ctx.fill();
+    ctx.strokeStyle = "#e8c77e"; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.beginPath();
+    for (const s of [-1, 1]) { ctx.moveTo(x + 4 * s, h / 2 - 4); ctx.lineTo(x + 8 * s, h / 2); ctx.lineTo(x + 4 * s, h / 2 + 4); }
+    ctx.stroke();
+    ctx.font = "600 11px ui-sans-serif, system-ui";
+    ctx.textBaseline = "middle";
+    for (const [name, s] of [["moving", -1], ["fixed", 1]]) {
+      const tw = ctx.measureText(name).width + 12, x0 = s < 0 ? x - 8 - tw : x + 8;
+      if (x0 < 2 || x0 + tw > w - 2) continue;
+      ctx.fillStyle = "rgba(20, 20, 22, .82)";
+      ctx.fillRect(x0, h - 28, tw, 18);
+      ctx.fillStyle = "#e6e6e8";
+      ctx.fillText(name, x0 + 6, h - 18.5);
     }
+    ctx.restore();
   }
+  const swipeHit = (x, rad = 10) => $("reg-mode").value === "swipe" && Math.abs(x - state.swipe * $("cv-reg").clientWidth) < rad;
 
   function drawHandles(view, pose, H) {
     const src = movingSrcCorners(state.left.w, state.left.h);
@@ -1945,11 +2225,12 @@ async function main() {
     ctx.stroke();
     ctx.strokeStyle = "#6a9ec8"; ctx.lineWidth = 1;
     ctx.stroke();
-    dst.forEach(([x, y]) => {
+    // handles, while they can be dragged
+    if (tweakOn()) dst.forEach(([x, y]) => {
       const px = view.ox + x * view.s, py = view.oy + y * view.s;
-      ctx.beginPath(); ctx.arc(px, py, 3.5, 0, 6.28);
-      ctx.fillStyle = "#dcdcdc"; ctx.fill();
-      ctx.strokeStyle = "#0c0c0c"; ctx.lineWidth = 1; ctx.stroke();
+      ctx.beginPath(); ctx.arc(px, py, 5, 0, 6.28);
+      ctx.fillStyle = "#e6e6e8"; ctx.fill();
+      ctx.strokeStyle = "#0c0c0c"; ctx.lineWidth = 1.5; ctx.stroke();
     });
       const cps = [];
     if ($("ffd").checked && state.cps) {
@@ -2115,11 +2396,12 @@ async function main() {
   }
 
   $("cv-reg").addEventListener("pointermove", (ev) => {
-    if (!state.pose || !state._view) return;
+    if (!state.pose || !state._view || ev.pointerType === "touch") return;
     const r = $("cv-reg").getBoundingClientRect();
     const x = ev.clientX - r.left, y = ev.clientY - r.top;
     const hit = rsCenterHit(x, y);
     $("cv-reg").classList.toggle("rs-over", hit);
+    $("cv-reg").classList.toggle("swipe-over", swipeHit(x));
     showRsTip(hit, x, y);
   });
   $("cv-reg").addEventListener("pointerleave", () => {
@@ -2127,166 +2409,186 @@ async function main() {
     showRsTip(false);
   });
 
-  $("cv-reg").addEventListener("pointerdown", (ev) => {
-    // Editing corners starts from the committed pose; panning keeps the preview.
-    if (state.preview && tweakOn()) { clearPreview(); return; }
-    if (!state._dst || !state._view || !state.pose) return;
-    $("cv-reg").focus();
-    const r = $("cv-reg").getBoundingClientRect();
-    const x = ev.clientX - r.left, y = ev.clientY - r.top;
+  // ── pointers on the overlay ──
+  // One pointer drags the roto-scale centre, a control point, a corner, the moving image (edit pose)
+  // or the view. A second finger turns the drag into a pinch: of the view, or with edit pose on, of
+  // the moving image, which then scales and turns about the fingers.
+  const cvReg = $("cv-reg");
+  const fingers = new Map();
+  let drag = null;  // { move(ev, x, y), end() }
+  const regAt = (e) => { const r = cvReg.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  /** A view point as a fixed-image position (1-based), in the frame the overlay is drawn in. */
+  const destAt = (x, y, v = state._view, p = state.pose) => [(x - v.ox) / v.s + 1 + p.ox, (y - v.oy) / v.s + 1 + p.oy];
+  /** Zoom the view by f about the view point (mx, my). */
+  function zoomView(mx, my, f) {
+    const showing = showInv() && state.poseInv && !state.preview;
+    const pose = showing ? state.poseInv : state.preview?.pose || state.pose;
+    if (!pose) return;
+    const H = state.preview ? state.preview.H : currentH();
+    const box = showing ? overlayBoxInv(pose, H) : overlayBox(pose, H);
+    const v0 = overlayView(cvReg, pose, H, box), rv = state.regView;
+    rv.z = Math.min(64, Math.max(0.2, rv.z * f));
+    const v1 = overlayView(cvReg, pose, H, box);
+    rv.x += mx - (v1.ox + ((mx - v0.ox) / v0.s) * v1.s);
+    rv.y += my - (v1.oy + ((my - v0.oy) / v0.s) * v1.s);
+    paintReg();
+  }
+  function startPinch() {
+    const spread = () => {
+      const [a, b] = [...fingers.values()];
+      return { x: (a[0] + b[0]) / 2, y: (a[1] + b[1]) / 2, d: Math.max(8, Math.hypot(b[0] - a[0], b[1] - a[1])), t: Math.atan2(b[1] - a[1], b[0] - a[0]) };
+    };
+    let was = spread(), moved = false;
+    const edit = tweakOn() && state.pose && state._view;
+    return {
+      move() {
+        const now = spread();
+        if (edit) {
+          if (!moved) pushUndo();
+          const turn = ((now.t - was.t + 3 * Math.PI) % (2 * Math.PI)) - Math.PI;
+          const H = composeSimC(currentH(), destAt(was.x, was.y), turn, Math.log(now.d / was.d), state.group);
+          const s = state._view.s;
+          state.H0 = mul3(new Float64Array([1, 0, (now.x - was.x) / s, 0, 1, (now.y - was.y) / s, 0, 0, 1]), H);
+          zeroTan();
+          paintReg();
+          applyWarp(false);
+          scheduleLiveMap();
+        } else {
+          state.regView.x += now.x - was.x;
+          state.regView.y += now.y - was.y;
+          zoomView(now.x, now.y, now.d / was.d);
+        }
+        moved = true;
+        was = now;
+      },
+      end() { if (edit && moved) { from("by hand"); applyWarp(true); } },
+    };
+  }
+  function startDrag(ev, x, y) {
+    if (swipeHit(x, ev.pointerType === "touch" ? 24 : 10)) {
+      return { move(e, xx) { state.swipe = Math.min(1, Math.max(0, xx / cvReg.clientWidth)); paintReg(); }, end() {} };
+    }
     if (rsCenterHit(x, y)) {
-      ev.preventDefault();
       // A roto-scale selection is a rotation about the old centre; a shift selection stays valid.
       if (state.preview?.kind === "rs") clearPreview();
-      const move = (e) => {
-        const xx = e.clientX - r.left, yy = e.clientY - r.top;
-        // Pointer → canvas in the frame the handle was drawn in (the preview's while one is shown).
-        const rv = state._rsView;
-        const v = rv?.view || state._view, p = rv?.pose || state.pose;
-        const ax = (xx - v.ox) / v.s + 1 + p.ox;
-        const ay = (yy - v.oy) / v.s + 1 + p.oy;
-        if (showInv() && state.poseInv && !state.preview) {
-          const [fx, fy] = mapPts(currentH(), [[ax, ay]])[0];
-          state.rsCenter = [fx, fy];
-        } else {
-          state.rsCenter = [ax, ay];
-        }
-        paintReg();
-        showRsTip(true, xx, yy);
-        scheduleLiveMap();
+      return {
+        move(e, xx, yy) {
+          // Pointer → canvas in the frame the handle was drawn in (the preview's while one is shown).
+          const rv = state._rsView;
+          const at = destAt(xx, yy, rv?.view, rv?.pose);
+          state.rsCenter = showInv() && state.poseInv && !state.preview ? mapPts(currentH(), [at])[0] : at;
+          paintReg();
+          showRsTip(true, xx, yy);
+          scheduleLiveMap();
+        },
+        end() { showRsTip(false); refreshMap(true); },
       };
-      const up = () => {
-        window.removeEventListener("pointermove", move);
-        window.removeEventListener("pointerup", up);
-        showRsTip(false);
-        refreshMap(true);
-      };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", up);
-      return;
     }
     if (!tweakOn()) {
-      const startX = x, startY = y;
-      const ox0 = state.regView.x, oy0 = state.regView.y;
-      const move = (e) => {
-        const xx = e.clientX - r.left, yy = e.clientY - r.top;
-        state.regView.x = ox0 + (xx - startX);
-        state.regView.y = oy0 + (yy - startY);
-        paintReg();
-      };
-      const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", up);
-      return;
+      const ox = state.regView.x, oy = state.regView.y;
+      return { move(e, xx, yy) { state.regView.x = ox + xx - x; state.regView.y = oy + yy - y; paintReg(); }, end() {} };
     }
     const hitNear = (pts, rad) => {
-      let hit = -1, best = rad;
+      let hit = -1, best = ev.pointerType === "touch" ? 2 * rad : rad;
       pts.forEach(([dx, dy], i) => {
-        const px = state._view.ox + dx * state._view.s, py = state._view.oy + dy * state._view.s;
-        const d = Math.hypot(px - x, py - y);
+        const d = Math.hypot(state._view.ox + dx * state._view.s - x, state._view.oy + dy * state._view.s - y);
         if (d < best) { best = d; hit = i; }
       });
       return hit;
     };
     const cpHit = state._cpsView?.length ? hitNear(state._cpsView, 10) : -1;
-    const hit = cpHit < 0 ? hitNear(state._dst, 12) : -1;
-    pushUndo();
+    const corner = cpHit < 0 ? hitNear(state._dst, 12) : -1;
+    // the pose before the drag goes into the history once the drag moves something
+    let moved = false;
+    const begin = () => { if (!moved) { pushUndo(); moved = true; } };
+    const redraw = () => { paintReg(); applyWarp(false); scheduleLiveMap(); };
     if (cpHit >= 0) {
       const srcF = ffdSource();
-      const lw = srcF ? state.left.w : state.right.w;
-      const lh = srcF ? state.left.h : state.right.h;
-      state._cpsDrag = Float32Array.from(state.cps);
-      const move = (e) => {
-        const xx = e.clientX - r.left, yy = e.clientY - r.top;
-        let ax = (xx - state._view.ox) / state._view.s + state.pose.ox;
-        let ay = (yy - state._view.oy) / state._view.s + state.pose.oy;
-        if (srcF) {
-          const [sx, sy] = mapPts(inv3(currentH()), [[ax + 1, ay + 1]])[0];
-          ax = sx - 1; ay = sy - 1;
-        }
-        const gx = state.cpsGx;
-        const lat = ffdLattice(lw, lh, gx, gx);
-        const [sx, sy] = destHalf(lw, lh);
-        state.cps[cpHit * 2] = (ax - lat[cpHit][0]) / sx;
-        state.cps[cpHit * 2 + 1] = (ay - lat[cpHit][1]) / sy;
-        applyFfd();
-        paintReg();
-        applyWarp(false);
-        scheduleLiveMap();
+      const lw = srcF ? state.left.w : state.right.w, lh = srcF ? state.left.h : state.right.h;
+      const before = Float32Array.from(state.cps);
+      return {
+        move(e, xx, yy) {
+          begin();
+          state._cpsDrag = before;
+          let at = destAt(xx, yy);
+          if (srcF) at = mapPts(inv3(currentH()), [at])[0];
+          const gx = state.cpsGx, rest = ffdLattice(lw, lh, gx, gx)[cpHit], [sx, sy] = destHalf(lw, lh);
+          state.cps[cpHit * 2] = (at[0] - 1 - rest[0]) / sx;
+          state.cps[cpHit * 2 + 1] = (at[1] - 1 - rest[1]) / sy;
+          applyFfd();
+          redraw();
+        },
+        end() {
+          state._cpsDrag = null;
+          if (!moved) return;
+          state.cpsStep = { from: before, to: Float32Array.from(state.cps) };
+          state._cpsApplied = Float32Array.from(state.cps);
+          applyWarp(true);
+        },
       };
-      const up = () => {
-        window.removeEventListener("pointermove", move);
-        window.removeEventListener("pointerup", up);
-        const from = state._cpsDrag;
-        state._cpsDrag = null;
-        if (from && from.some((v, i) => v !== state.cps[i])) state.cpsStep = { from, to: Float32Array.from(state.cps) };
-        state._cpsApplied = Float32Array.from(state.cps);
-        applyWarp(true);
-      };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", up);
-      return;
     }
-    if (hit >= 0) {
-      const move = (e) => {
-        const xx = e.clientX - r.left, yy = e.clientY - r.top;
-        const ax = (xx - state._view.ox) / state._view.s + 1 + state.pose.ox;
-        const ay = (yy - state._view.oy) / state._view.s + 1 + state.pose.oy;
-        const src = movingSrcCorners(state.left.w, state.left.h);
-        const cur = mapPts(currentH(), src);
-        const nxt = cur.map((p) => p.slice());
-        nxt[hit] = [ax, ay];
-        const dest = state.group === "affine" ? parallelogramMove(cur, hit, [ax, ay]) : nxt;
-        state.H0 = state.group === "affine" ? HAffineFromPts(src, dest) : HHomographyFromPts(src, dest);
-        zeroTan();
-        paintReg();
-        applyWarp(false);
-        scheduleLiveMap();
+    if (corner >= 0) {
+      return {
+        move(e, xx, yy) {
+          begin();
+          const src = movingSrcCorners(state.left.w, state.left.h), cur = mapPts(currentH(), src), at = destAt(xx, yy);
+          const dest = state.group === "affine" ? parallelogramMove(cur, corner, at) : cur.map((p, i) => (i === corner ? at : p.slice()));
+          state.H0 = state.group === "affine" ? HAffineFromPts(src, dest) : HHomographyFromPts(src, dest);
+          zeroTan();
+          redraw();
+        },
+        end() { if (moved) { from("by hand"); applyWarp(true); } },
       };
-      const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); applyWarp(true); };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", up);
-      return;
     }
     let lastX = x, lastY = y;
-    const move = (e) => {
-      const xx = e.clientX - r.left, yy = e.clientY - r.top;
-      const dx = (xx - lastX) / state._view.s, dy = (yy - lastY) / state._view.s;
-      lastX = xx; lastY = yy;
-      applyNudge(state.tan, dragNudge(dx, dy, e, state.group));
-      syncTan();
-      paintReg();
-      applyWarp(false);
-      scheduleLiveMap();
+    return {
+      move(e, xx, yy) {
+        begin();
+        applyNudge(state.tan, dragNudge((xx - lastX) / state._view.s, (yy - lastY) / state._view.s, e, state.group));
+        lastX = xx; lastY = yy;
+        syncTan();
+        redraw();
+      },
+      end() { if (moved) { from("by hand"); applyWarp(true); } },
     };
-    const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); applyWarp(true); };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+  }
+  cvReg.addEventListener("pointerdown", (ev) => {
+    if (job.kind && tweakOn()) return;  // a running step owns the pose
+    // Editing starts from the committed pose; panning keeps the preview.
+    if (state.preview && tweakOn()) { clearPreview(); return; }
+    if (!state._dst || !state._view || !state.pose || (ev.button === 2 && !tweakOn())) return;
+    cvReg.focus({ preventScroll: true });
+    cvReg.setPointerCapture(ev.pointerId);
+    fingers.set(ev.pointerId, regAt(ev));
+    if (fingers.size === 1) drag = startDrag(ev, ...regAt(ev));
+    else if (fingers.size === 2) { drag?.end(); drag = startPinch(); }
   });
+  cvReg.addEventListener("pointermove", (ev) => {
+    if (!fingers.has(ev.pointerId)) return;
+    const at = regAt(ev);
+    fingers.set(ev.pointerId, at);
+    drag?.move(ev, at[0], at[1]);
+  });
+  // (a finger left over from a pinch does nothing until it lifts too)
+  const lift = (ev) => {
+    if (!fingers.delete(ev.pointerId)) return;
+    const d = drag;
+    drag = null;
+    d?.end();
+  };
+  cvReg.addEventListener("pointerup", lift);
+  cvReg.addEventListener("pointercancel", lift);
 
   $("cv-reg").addEventListener("wheel", (ev) => {
     if (!state.left || !state.right) return;
     ev.preventDefault();
     if (!tweakOn()) {
-      const showing = showInv() && state.poseInv;
-      const pose = showing ? state.poseInv : state.pose;
-      if (!pose) return;
-      const r = $("cv-reg").getBoundingClientRect();
-      const mx = ev.clientX - r.left, my = ev.clientY - r.top;
-      const rv = state.regView;
-      const box = showing ? overlayBoxInv(pose, currentH()) : overlayBox(pose, currentH());
-      const sFit = Math.min(r.width / Math.max(box.w, 1), r.height / Math.max(box.h, 1));
-      const s0 = sFit * rv.z;
-      const ox0 = (r.width - box.w * s0) / 2 + rv.x - box.x0 * s0;
-      const oy0 = (r.height - box.h * s0) / 2 + rv.y - box.y0 * s0;
-      const ix = (mx - ox0) / s0, iy = (my - oy0) / s0;
-      rv.z = Math.min(16, Math.max(0.2, rv.z * (ev.deltaY < 0 ? 1.12 : 1 / 1.12)));
-      const s1 = sFit * rv.z;
-      rv.x = mx - (ix - box.x0) * s1 - (r.width - box.w * s1) / 2;
-      rv.y = my - (iy - box.y0) * s1 - (r.height - box.h * s1) / 2;
-      paintReg();
+      // (proportional to the scroll, so a trackpad zooms smoothly; a wheel notch is about 12%)
+      const [mx, my] = regAt(ev);
+      zoomView(mx, my, Math.exp(-Math.max(-120, Math.min(120, ev.deltaY * (ev.deltaMode === 1 ? 33 : 1))) * 0.00115 * (ev.ctrlKey ? 6 : 1)));
       return;
     }
+    if (job.kind) return;
     const d = wheelNudge(ev);
     if (!d) return;
     pushUndo();
@@ -2304,18 +2606,16 @@ async function main() {
   });
 
   window.addEventListener("keydown", (ev) => {
-    if (typingTarget(ev.target)) return;
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") {
-      ev.preventDefault();
-      const s = state.undo.pop();
-      if (s) { restorePose(s); applyFfd(); applyWarp(true); }
-      return;
+    if (typingTarget(ev)) return;
+    if (ev.ctrlKey || ev.metaKey) {
+      const k = ev.key.toLowerCase();
+      if (k === "z" || k === "y") {
+        ev.preventDefault();
+        if (k === "y" || ev.shiftKey) redo(); else undo();
+        return;
+      }
     }
-    if (ev.key === "?" || (ev.shiftKey && ev.key === "/")) {
-      toggleLog(true);
-      log(HELP);
-      return;
-    }
+    if (ev.key === "?" || (ev.shiftKey && ev.key === "/")) { ev.preventDefault(); showHelp(); return; }
     const d = tweakOn() ? keyNudge(ev, state.group) : null;
     if (!d) return;
     ev.preventDefault();
@@ -2331,18 +2631,15 @@ async function main() {
     return m !== "NCC" && $("exact")?.checked ? `${m} exact` : m;
   }
 
-  function fmtScore(v) {
-    if (Math.abs(v) >= 1000 || (Math.abs(v) > 0 && Math.abs(v) < 0.001)) return v.toExponential(3);
-    return v.toFixed(4);
-  }
-
   function rsCaption(m) {
-    return `${m.symmetric ? "sym " : ""}peak${m.calib ? " z" : ""} ${fmtScore(m.peak)}  Δθ ${((m.dth || 0) * 180 / Math.PI).toFixed(1)}°  ×${Math.exp(m.dsg || 0).toFixed(3)}`;
+    return `peak ${fmtScore(m.peak)} at ${((m.dth || 0) * 180 / Math.PI).toFixed(1)}°, ×${Math.exp(m.dsg || 0).toFixed(3)}`;
   }
 
   // Both maps about the current pose, the shift map first (it also sets the status line).
-  async function refreshMapUnlocked(pin) {
+  // Made only while the Maps tab shows them (or `force`): opening it makes them for the pose then.
+  async function refreshMapUnlocked(pin, force = false) {
     if (!state.left || !state.right) return;
+    if (!force && !mapDockOn()) { state.maps = { shift: null, rs: null }; return; }
     try {
       const t0 = performance.now();
       const name = $("metric").value;
@@ -2372,9 +2669,7 @@ async function main() {
       };
       state.maps.rs = rs;
       renderMap("rs");
-      const zero = fmtScore(state._ns ?? sh.zero);
-      $("live").textContent = `${scoreName()}  nS ${zero}   shift peak${sh.calib ? " z" : ""} ${fmtScore(sh.peak)} at (${sh.dx.toFixed(1)}, ${sh.dy.toFixed(1)})   roto-scale peak${rs.calib ? " z" : ""} ${fmtScore(rs.peak)}`;
-      state._mapCap = `peak ${fmtScore(sh.peak)}  (${sh.dx.toFixed(1)}, ${sh.dy.toFixed(1)}) px`;
+      state._mapCap = `peak ${fmtScore(sh.peak)} at ${(-sh.dx).toFixed(1)}, ${(-sh.dy).toFixed(1)} px`;
       state._rsCap = rsCaption(rs);
       $("map-meta").textContent = state._mapCap;
       $("rs-meta").textContent = state._rsCap;
@@ -2383,8 +2678,8 @@ async function main() {
     } catch (e) { log(e.stack || e); }
   }
 
-  function refreshMap(pin) {
-    return requestGpu({ map: true, pin: !!pin });
+  function refreshMap(pin, force = false) {
+    return requestGpu({ map: true, pin: !!pin, force });
   }
 
   // A map cell under the pointer → the lag it stands for and the pose it would give.
@@ -2440,13 +2735,27 @@ async function main() {
     renderMaps();
     await requestGpu({});
     if (seq !== previewSeq) return;
-    const pose = poseFromOverlay(await zc.overlay(s.H));
+    const ov = await overlayAt(s.H);
     const now = (await zc.score(s.H)).fwd;
     const then = (await zc.score(currentH())).fwd;
     if (seq !== previewSeq) return;
-    state.preview = { H: Float64Array.from(s.H), base: Float64Array.from(currentH()), pose, label: s.label, score: now, current: then, kind: s.kind };
+    state.preview = { H: Float64Array.from(s.H), base: Float64Array.from(currentH()), pose: ov.take(state.preview?.pose), label: s.label, score: now, current: then, kind: s.kind };
     paintReg();
+    syncPreviewBar();
   }
+  /** What the previewed map cell is and how it scores against the current pose, with Apply / Cancel. */
+  function syncPreviewBar() {
+    const p = state.preview;
+    $("preview-bar").hidden = !p;
+    if (!p) return;
+    $("preview-label").textContent = p.label;
+    const gain = p.current > 0 ? (p.score / p.current - 1) * 100 : 0;
+    const el = $("preview-score");
+    el.textContent = `score ${fmtScore(p.score)}, ${Math.abs(gain) < 0.05 ? "the same as now" : `${gain > 0 ? "+" : "−"}${Math.abs(gain).toFixed(1)}% on the current pose`}`;
+    el.className = p.score > p.current ? "up" : "down";
+  }
+  $("btn-preview-apply").onclick = () => { if (state.preview) commitPose(state.preview.H); };
+  $("btn-preview-cancel").onclick = () => clearPreview();
 
   // Cancel: drop the preview and put the committed pose back on the overlay.
   function clearPreview() {
@@ -2454,6 +2763,7 @@ async function main() {
     previewSeq++;
     state.preview = null;
     state.mapMark = null;
+    syncPreviewBar();
     if (!had) return;
     renderMaps();
     if (state.pose) applyWarp(false);
@@ -2463,9 +2773,11 @@ async function main() {
     previewSeq++;
     state.preview = null;
     state.mapMark = null;
+    syncPreviewBar();
     pushUndo();
     state.H0 = Float64Array.from(H);
     zeroTan();
+    from("from a map");
     await applyWarp(true);
   }
 
@@ -2475,15 +2787,39 @@ async function main() {
     const cv = $(P.cv);
     if (!cv) continue;
     let drag = null, dragged = false;
+    const touches = new Map();
     const view = () => state.mapViews[kind] || state.mapDraw[kind]?.fit || null;
+    /** Zoom by f about the client point (cx, cy); zooming out stops at the fit view. */
+    const zoomAt = (cx, cy, f) => {
+      const d = state.mapDraw[kind], v = view();
+      if (!d || !v) return;
+      const r = cv.getBoundingClientRect(), mx = cx - r.left, my = cy - r.top;
+      const zoom = Math.min(64, Math.max(1, (v.sx * f) / d.fit.sx));
+      if (zoom <= 1.0001) state.mapViews[kind] = null;
+      else {
+        const g = (zoom * d.fit.sx) / v.sx;
+        state.mapViews[kind] = clampMapView({ sx: v.sx * g, sy: v.sy * g, ox: mx - (mx - v.ox) * g, oy: my - (my - v.oy) * g }, d.frame, mapVis(state.maps[kind]));
+      }
+      renderMap(kind);
+    };
     cv.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0) return;
+      touches.set(ev.pointerId, [ev.clientX, ev.clientY]);
+      if (touches.size === 2) { drag = null; dragged = true; return; }  // a pinch, and no click after it
       const v = view();
       if (!v) return;
       drag = { x: ev.clientX, y: ev.clientY, v: { ...v }, id: ev.pointerId };
       dragged = false;
     });
     cv.addEventListener("pointermove", (ev) => {
+      if (touches.size === 2 && touches.has(ev.pointerId)) {
+        const gap = () => { const [a, b] = [...touches.values()]; return Math.max(8, Math.hypot(a[0] - b[0], a[1] - b[1])); };
+        const was = gap();
+        touches.set(ev.pointerId, [ev.clientX, ev.clientY]);
+        const [a, b] = [...touches.values()];
+        zoomAt((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, gap() / was);
+        return;
+      }
       if (drag && ev.pointerId === drag.id && (ev.buttons & 1)) {
         const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
         if (!dragged && Math.hypot(dx, dy) > 3) { dragged = true; cv.setPointerCapture(ev.pointerId); cv.classList.add("panning"); }
@@ -2501,6 +2837,7 @@ async function main() {
       $(P.meta).textContent = `${s.label}  ·  ${fmtScore(s.score)}`;
     });
     const endDrag = (ev) => {
+      touches.delete(ev.pointerId);
       if (drag && dragged) { try { cv.releasePointerCapture(ev.pointerId); } catch { /* not captured */ } }
       cv.classList.remove("panning");
       drag = null;
@@ -2523,30 +2860,18 @@ async function main() {
       const d = state.mapDraw[kind];
       if (!d) return;
       ev.preventDefault();
-      const r = cv.getBoundingClientRect();
-      const mx = ev.clientX - r.left, my = ev.clientY - r.top;
-      const v = view();
-      const f = Math.exp(-ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015));
-      // zooming out stops at the fit view (the map filling its pane), never smaller
-      const zoom = Math.min(64, Math.max(1, (v.sx * f) / d.fit.sx));
-      if (zoom <= 1.0001) state.mapViews[kind] = null;
-      else {
-        const g = (zoom * d.fit.sx) / v.sx;
-        state.mapViews[kind] = clampMapView({ sx: v.sx * g, sy: v.sy * g, ox: mx - (mx - v.ox) * g, oy: my - (my - v.oy) * g }, d.frame, mapVis(state.maps[kind]));
-      }
-      renderMap(kind);
+      zoomAt(ev.clientX, ev.clientY, Math.exp(-ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015)));
     }, { passive: false });
     $(kind === "rs" ? "rs-fit" : "map-fit").onclick = () => { state.mapViews[kind] = null; renderMap(kind); };
   }
   window.addEventListener("keydown", (ev) => {
-    if (typingTarget(ev.target) || !state.preview) return;
+    if (typingTarget(ev) || !state.preview) return;
     if (ev.key === "Escape") clearPreview();
     else if (ev.key === "Enter") { ev.preventDefault(); commitPose(state.preview.H); }
   });
 
-  // Preview note on the overlay: the committed footprint dashed, the scores, the keys.
+  // While a preview shows: the committed pose's outline, dashed.
   function drawPreviewNote(ctx, view, pose) {
-    const p = state.preview;
     const src = movingSrcCorners(state.left.w, state.left.h);
     const dst = mapPts(currentH(), src).map(([x, y]) => [view.ox + (x - 1 - pose.ox) * view.s, view.oy + (y - 1 - pose.oy) * view.s]);
     const dpr = devicePixelRatio || 1;
@@ -2559,35 +2884,7 @@ async function main() {
     dst.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
     ctx.closePath();
     ctx.stroke();
-    ctx.setLineDash([]);
-    const better = p.score > p.current;
-    const lines = [
-      `preview  ${p.label}`,
-      `nS ${fmtScore(p.score)}  (now ${fmtScore(p.current)}, ${better ? "+" : ""}${fmtScore(p.score - p.current)})`,
-      "double-click or Enter: apply   right-click or Esc: cancel",
-    ];
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
-    const w = Math.max(...lines.map((l) => ctx.measureText(l).width)) + 16;
-    ctx.fillStyle = "rgba(12,12,12,0.82)";
-    ctx.fillRect(8, 8, w, lines.length * 17 + 8);
-    ctx.strokeStyle = "#e6c36a";
-    ctx.strokeRect(8.5, 8.5, w - 1, lines.length * 17 + 7);
-    ctx.textBaseline = "top";
-    lines.forEach((l, i) => {
-      ctx.fillStyle = i === 0 ? "#e6c36a" : i === 1 ? (better ? "#7dba6a" : "#d98a7a") : "#9a9a9a";
-      ctx.fillText(l, 16, 13 + i * 17);
-    });
     ctx.restore();
-  }
-  function grayToRgba(g) {
-    const n = g.length;
-    const rgba = new Uint8ClampedArray(n * 4);
-    for (let i = 0, j = 0; i < n; i++, j += 4) {
-      const v = g[i] <= 0 ? 0 : g[i] >= 1 ? 255 : (g[i] * 255 + 0.5) | 0;
-      rgba[j] = rgba[j + 1] = rgba[j + 2] = v;
-      rgba[j + 3] = 255;
-    }
-    return rgba;
   }
 
   // The engine preprocesses each image per the settings (CLAHE, band pass, invert); the pane
@@ -2596,7 +2893,10 @@ async function main() {
     const img = state[which];
     if (!img) return;
     await zcSync();
-    img.rgba = grayToRgba(await zc.workImage(which === "left" ? 0 : 1, img.w, img.h));
+    // averaged on the device down to what a pane can show
+    const k = Math.max(1, Math.ceil(Math.max(img.w, img.h) / PANE_PX));
+    const w = Math.ceil(img.w / k), h = Math.ceil(img.h / k);
+    img.view = { k, w, h, cv: toCanvas(await zc.workView(which === "left" ? 0 : 1, { w, h, k }), w, h) };
   }
 
   async function rebakeAll() {
@@ -2612,17 +2912,27 @@ async function main() {
     if ($("bp-coarse")) $("bp-coarse").disabled = !on;
   }
 
-  async function ingest(which, img) {
-    const rgba = img.srcRgba || img.rgba;
-    await zcSync();
-    await zc.setImage(which === "left" ? 0 : 1, rgba, img.w, img.h);
-    state[which] = { ...img, rgba, srcRgba: rgba };
-    const fname = $(which === "left" ? "fname-left" : "fname-right");
-    if (fname) {
-      fname.textContent = `${img.name || "image"} · ${img.w}×${img.h}`;
-      fname.title = fname.textContent;
-      fname.classList.add("set");
+  function syncNames() {
+    for (const [side, id] of [["left", "fname-left"], ["right", "fname-right"]]) {
+      const img = state[side], el = $(id);
+      el.textContent = img ? `${img.name || "image"} · ${img.w}×${img.h}` : "—";
+      el.title = el.textContent;
+      el.classList.toggle("set", !!img);
     }
+  }
+  /** Largest corner error of pose H against the example's known pose, in fixed pixels. */
+  function truthError(H) {
+    if (!state.truth || !state.left) return null;
+    const c = movingSrcCorners(state.left.w, state.left.h);
+    const a = mapPts(H, c), b = mapPts(state.truth.flat(), c);
+    return Math.max(...a.map(([x, y], i) => Math.hypot(x - b[i][0], y - b[i][1])));
+  }
+
+  async function ingest(which, img) {
+    await zcSync();
+    await zc.setImage(which === "left" ? 0 : 1, img.rgba, img.w, img.h);
+    state[which] = { ...img };
+    syncNames();
     $("app").dataset.images = String((state.left ? 1 : 0) + (state.right ? 1 : 0));
     $("app").dataset[which] = "1";
     await bakeSide(which);
@@ -2633,8 +2943,10 @@ async function main() {
     const note = [$("clahe").checked ? "CLAHE" : "", $("band")?.checked ? "band" : "", $("invert")?.checked ? "invert" : ""].filter(Boolean).join(" ");
     log(`loaded ${which} ${img.w}×${img.h}${note ? "  " + note : ""}`);
     await showImages();
+    syncModelUi();
     if (state.left && state.right) {
-      state._ns0 = (await zc.score(identityH())).fwd;
+      state._ns0 = await zc.score(identityH());
+      from("start");
       await applyWarp(true);
     }
   }
@@ -2644,6 +2956,7 @@ async function main() {
     const n1 = state.n1 || state.kpsL?.length || 0;
     const n2 = state.n2 || state.kpsR?.length || 0;
     $("sum-kps").textContent = n1 ? `${n1} / ${n2}` : "";
+    $("sum-kps").title = `Keypoints: moving / fixed${state.workedAt ? `, found with the images reduced to ${state.workedAt}` : ""}`;
     if (!state.matchJ) {
       $("sum-match").textContent = "";
       $("sum-inl").textContent = "";
@@ -2657,11 +2970,10 @@ async function main() {
     }
     $("sum-match").textContent = String(nMatch);
     $("sum-inl").textContent = `${nInl} inliers`;
-    $("sum-inl").parentElement.title = `${nInl} of ${nMatch} matches lie within ${+$("d-inlier_px").value || INLIER_PX} px of the matching fit (the pose before Refine)`;
+    $("sum-inl").parentElement.title = `${nInl} of ${nMatch} matches lie within ${+inlierPx().toFixed(1)} px of the matching fit (the pose before Refine)`;
     if (H) {
       if ($("h-summary")) $("h-summary").textContent = poseLine(H);
     }
-    if ($("status-extra")) $("status-extra").textContent = `inlier ${+$("d-inlier_px").value | 0} px`;
   }
 
   function applyMutual(mj, n1, n2) {
@@ -2688,7 +3000,7 @@ async function main() {
    *  the pose has become since. */
   function refreshInliers() {
     if (!state.kpsL || !state.matchJ) return;
-    state.inlier = kpInliers(state.kpsL, state.kpsR, state.matchJ, state.matchH || currentH(), +$("d-inlier_px").value || INLIER_PX);
+    state.inlier = kpInliers(state.kpsL, state.kpsR, state.matchJ, state.matchH || currentH(), inlierPx());
     writeMatchStats(currentH());
     showImages();
   }
@@ -2696,8 +3008,10 @@ async function main() {
   async function ingestDetect(n1, n2) {
     state.n1 = n1; state.n2 = n2;
     state.poseClimbed = false;
-    state.kpsL = kpRows(await zc.keypoints(0), await zc.keypointFrames(0));
-    state.kpsR = kpRows(await zc.keypoints(1), await zc.keypointFrames(1));
+    const data = await zc.pairData();
+    [state.kpsL, state.kpsR] = data.kps.map(kpRows);
+    state.pxScale = data.inlierPx / zc.settings.inlier_px;
+    framesSoon();
     state.matchJ = state.matchJRaw = state.matchRev = state.inlier = null;
     state.matchScore = state._scoreRange = null;
     state.kpSel = null;
@@ -2718,17 +3032,20 @@ async function main() {
       state.cpsGrad = null;
       applyFfd();
     }
-    state.kpsL = kpRows(await zc.keypoints(0), await zc.keypointFrames(0));
-    state.kpsR = kpRows(await zc.keypoints(1), await zc.keypointFrames(1));
+    const data = await zc.pairData();
+    [state.kpsL, state.kpsR] = data.kps.map(kpRows);
+    state.consensus = { agree: data.agree, of: data.of, weak: data.weak };
+    state.pxScale = data.inlierPx / zc.settings.inlier_px;
+    framesSoon();
     state.n1 = n1 = state.kpsL.length;
     state.n2 = n2 = state.kpsR.length;
-    state.matchJRaw = await zc.matches();
+    state.matchJRaw = data.matches;
     state.matchJ = Uint32Array.from(state.matchJRaw);
     state.matchRev = applyMutual(state.matchJ, n1, n2);
     state.matchH = Array.from(H);
-    state.inlier = kpInliers(state.kpsL, state.kpsR, state.matchJ, H, +$("d-inlier_px").value || INLIER_PX);
-    state.matchScore = await zc.matchScores();
-    state._scoreRange = matchScoreRange();
+    state.inlier = kpInliers(state.kpsL, state.kpsR, state.matchJ, H, inlierPx());
+    state.matchScore = state._scoreRange = null;
+    await loadStrengths();
     state.kpSel = null;
     writeMatchStats(H);
     await showImages();
@@ -2744,6 +3061,9 @@ async function main() {
     applyFfd();  // + B-spline is the user's model choice and stays; the lattice restarts at rest
     state.trail = [];
     state.trailSel = -1;
+    state.truth = null;
+    clearUndo();
+    for (const key of ["weak", "search", "stack", "export"]) clearNotice(key);  // (about the last pair)
     state.kpsL = state.kpsR = state.matchJ = state.matchJRaw = state.matchRev = state.inlier = state.kpSel = state.kpHover = null;
     state.matchScore = state._scoreRange = null;
     state.n1 = state.n2 = 0;
@@ -2752,10 +3072,10 @@ async function main() {
     $("sum-match").textContent = "";
     $("sum-inl").textContent = "";
     if ($("res-pose")) $("res-pose").textContent = "";
-    $("sum-h").textContent = "";
+    state.consensus = state.now = null;
+    state.poseKeyed = false;
     if ($("h-summary")) $("h-summary").textContent = "";
     if ($("Htxt")) $("Htxt").textContent = "";
-    if ($("status-extra")) $("status-extra").textContent = "";
     setDock("kp");
     state.regView = { z: 1, x: 0, y: 0 };
     applyFfd();
@@ -2763,57 +3083,70 @@ async function main() {
   }
 
 
+  /** Decode what the user opened, saying so while it takes time and on screen when it fails. */
+  async function opening(names, fn) {
+    setBusy(true, "opening…", "open");
+    try { return await fn(); } catch (e) { fail(e, `Could not open ${names}`); return null; } finally { setBusy(false); }
+  }
+  const noted = (img) => { if (img.notes.length) notify(`${img.name}: ${img.notes.join("; ")}.`); };
   async function openFile(which, file) {
     if (!file || job.kind || stackRun.active) return;
+    const img = await opening(file.name, () => readImage(file, { maxPx }));
+    if (!img) return;
     if (stackOn()) setMode("pair");  // a single image is a pair, not a slice
-    const img = await fileToRgba(file, false);
     resetPairState();
     if (which === "left") state.stem = file.name.replace(/\.[^.]*$/, "");
-    await ingest(which, img);
+    await opening(file.name, () => ingest(which, img));
+    noted(img);
+    if (img.pages > 1) {
+      notify(`${file.name} has ${img.pages} pages; this is the first.`, { action: { label: "Open all as a stack", run: () => { setMode("stack"); openSlices(which === "left" ? "mov" : "fix", [file]); } } });
+    }
   }
-  /** Two files dropped together: the first is moving, the second fixed. */
+  /** Two files together: the first is moving, the second fixed. */
   async function openPair(files) {
-    if (files.length < 2 || job.kind || stackRun.active) return false;
-    if (stackOn()) setMode("pair");
-    const [a, b] = await Promise.all([fileToRgba(files[0], false), fileToRgba(files[1], false)]);
+    const both = `${files[0].name} and ${files[1].name}`;
+    const pair = await opening(both, () => Promise.all(files.map((f) => readImage(f, { maxPx }))));
+    if (!pair) return;
     resetPairState();
     state.stem = files[0].name.replace(/\.[^.]*$/, "");
-    await ingest("left", a);
-    await ingest("right", b);
+    await opening(both, async () => { await ingest("left", pair[0]); await ingest("right", pair[1]); });
+    pair.forEach(noted);
     log(`opened ${files[0].name} → moving, ${files[1].name} → fixed`);
-    return true;
   }
-  $("btn-open-left").onclick = () => $("file-left").click();
-  $("btn-open-right").onclick = () => $("file-right").click();
-  $("btn-empty-left").onclick = () => $("file-left").click();
-  $("btn-empty-right").onclick = () => $("file-right").click();
-  // The overlay takes drops too: two files are moving then fixed; one fills the missing side.
-  {
-    const el = $("pane-reg");
-    el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("over"); });
-    el.addEventListener("dragleave", () => el.classList.remove("over"));
-    el.addEventListener("drop", async (e) => {
-      e.preventDefault(); el.classList.remove("over");
-      const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith("image/"));
-      if (await openPair(files)) return;
-      if (!files[0]) return;
-      if (state.left && state.right) { log("drop on the moving or the fixed pane to replace one image"); return; }
-      await openFile(state.left ? "right" : "left", files[0]);
-    });
+  /** Files dropped or pasted, on one side's pane or anywhere (side null: the empty one). */
+  async function takeFiles(list, side = null) {
+    const files = [...list].filter(isImageFile);
+    if (!files.length) { if (list.length) notify("None of those files is an image.", { kind: "warn" }); return; }
+    if (job.kind || stackRun.active) { notify("A step is running. Stop it, or wait, before opening images.", { kind: "warn" }); return; }
+    if (stackOn()) { await openSlices(side ? (side === "left" ? "mov" : "fix") : stack.mov.length ? "fix" : "mov", files); return; }
+    if (files.length > 2) {
+      notify(`${files.length} images: a pair takes two. Open them as the slices of a stack?`, { action: { label: "Open as the moving stack", run: () => { setMode("stack"); openSlices("mov", files); } } });
+      return;
+    }
+    if (files.length === 2) { await openPair(files); return; }
+    const to = side || (!state.left ? "left" : !state.right ? "right" : null);
+    if (!to) { notify("Both images are open. Drop it on the moving or the fixed image (Keypoints tab) to replace that one.", { kind: "warn" }); return; }
+    await openFile(to, files[0]);
   }
-  $("file-left").onchange = () => openFile("left", $("file-left").files[0]);
-  $("file-right").onchange = () => openFile("right", $("file-right").files[0]);
-  ["pane-left", "pane-right"].forEach((id) => {
+  const pick = (side) => $(stackOn() ? `file-stack-${side}` : `file-${side}`).click();
+  for (const side of ["left", "right"]) {
+    $(`btn-open-${side}`).onclick = () => pick(side);
+    $(`btn-empty-${side}`).onclick = () => pick(side);
+    const input = $(`file-${side}`);
+    // (cleared, so picking the same file again opens it again)
+    input.onchange = () => { const f = input.files[0]; input.value = ""; openFile(side, f); };
+  }
+  $("btn-empty-example").onclick = () => { $("preset").value = "landsat-b"; $("preset").dispatchEvent(new Event("change")); };
+  // Drops land on a side's pane or on the overlay; anywhere else on the page they do nothing (the
+  // browser would leave the page to show the file).
+  for (const type of ["dragover", "drop"]) window.addEventListener(type, (e) => e.preventDefault());
+  for (const [id, side] of [["pane-reg", null], ["pane-left", "left"], ["pane-right", "right"]]) {
     const el = $(id);
-    el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("over"); });
-    el.addEventListener("dragleave", () => el.classList.remove("over"));
-    el.addEventListener("drop", async (e) => {
-      e.preventDefault(); el.classList.remove("over");
-      const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith("image/"));
-      if (await openPair(files)) return;
-      if (files[0]) await openFile(el.dataset.side === "left" ? "left" : "right", files[0]);
-    });
-  });
+    el.addEventListener("dragover", () => el.classList.add("over"));
+    el.addEventListener("dragleave", (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove("over"); });
+    el.addEventListener("drop", (e) => { el.classList.remove("over"); takeFiles(e.dataTransfer.files, side); });
+  }
+  window.addEventListener("paste", (e) => { if (e.clipboardData?.files.length) { e.preventDefault(); takeFiles(e.clipboardData.files); } });
   const pickKp = (side, ev, persist) => {
     const cv = side === "L" ? $("cv-left") : $("cv-right");
     const view = side === "L" ? state._viewL : state._viewR;
@@ -2857,7 +3190,6 @@ async function main() {
   $("cv-left").addEventListener("mouseleave", () => { if (state.kpHover) { state.kpHover = null; showImages(); } });
   $("cv-right").addEventListener("mouseleave", () => { if (state.kpHover) { state.kpHover = null; showImages(); } });
   state._viewL = state._viewR = null;
-  window.addEventListener("resize", () => { showImages(); drawTrail(); drawCbar(); if (state.pose) applyWarp(false); });
 
   $("clahe").onchange = () => rebakeAll();
   if ($("band")) $("band").onchange = () => { syncBand(); rebakeAll(); };
@@ -2915,10 +3247,14 @@ async function main() {
       if (state.cpsStart) for (let i = 0; i < state.cpsStart.length; i++) state.cpsStart[i] = -state.cpsStart[i];
       applyFfd();
     }
+    if (state.truth) { const T = inv3(state.truth.flat()); state.truth = [0, 3, 6].map((i) => Array.from(T.slice(i, i + 3))); }
     state.rsCenter = null;
+    clearUndo();  // (its poses map the other way)
+    syncNames();
     showImages();
     writeH();
-    applyWarp(true);
+    // the identity's score, the status line's baseline, is another one now
+    zc.score(identityH()).then((s) => { state._ns0 = s; return applyWarp(true); }).catch((e) => fail(e, "Swap failed"));
     log("swapped moving and fixed");
   };
 
@@ -2944,7 +3280,7 @@ async function main() {
   $("kp-show").onchange = () => showImages();
   $("kp-lines").onchange = () => showImages();
   if ($("kp-dots")) $("kp-dots").onchange = () => showImages();
-  if ($("kp-line-color")) $("kp-line-color").onchange = () => showImages();
+  $("kp-line-color").onchange = async () => { await loadStrengths(); showImages(); };
   $("d-inlier_px").addEventListener("input", refreshInliers);
   $("mutual").onchange = () => {
     if (!state.matchJRaw || !state.n1) return;
@@ -2953,7 +3289,7 @@ async function main() {
     refreshInliers();
   };
   $("h-digits").onchange = () => { if (state.left && state.right) writeH(); };
-  if ($("tweak")) $("tweak").onchange = () => { syncTweakUi(); };
+  $("tweak").onchange = () => { syncTweakUi(); if (state.pose) paintReg(); };
   if ($("zoom-ov")) {
     $("zoom-ov").onchange = () => {
       state.regView = { z: 1, x: 0, y: 0 };
@@ -2969,17 +3305,13 @@ async function main() {
   const onRsBoundDraw = () => renderMap("rs");
   if ($("rs-smin")) { $("rs-smin").oninput = onRsBoundDraw; $("rs-smin").onchange = onRsBound; }
   if ($("rs-smax")) { $("rs-smax").oninput = onRsBoundDraw; $("rs-smax").onchange = onRsBound; }
-  $("btn-h-toggle").onclick = () => {
-    const on = $("Htxt").hidden;
-    $("Htxt").hidden = !on;
-    $("btn-h-toggle").setAttribute("aria-pressed", String(on));
-  };
+  $("h-show").onchange = () => { $("Htxt").hidden = !$("h-show").checked; };
   $("btn-copy-h").onclick = async () => {
     try {
       await navigator.clipboard.writeText($("Htxt").textContent || fmtH(currentH(), hDigits()));
       $("btn-copy-h").textContent = "copied";
-      setTimeout(() => { $("btn-copy-h").textContent = "copy"; }, 900);
-    } catch (e) { log(String(e)); }
+      setTimeout(() => { $("btn-copy-h").textContent = "copy matrix"; }, 900);
+    } catch (e) { fail(e, "Could not copy"); }
   };
   function downloadBlob(blob, name) {
     const a = document.createElement("a");
@@ -2989,7 +3321,7 @@ async function main() {
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
   function exportWarp() {
-    if (!state.left || !state.right) { log("need both images"); return; }
+    if (!state.left || !state.right) { needPair(); return; }
     applyFfd();
     const H = currentH();
     const on = !!$("ffd")?.checked && state.cps;
@@ -3009,29 +3341,86 @@ async function main() {
     zcSync()
       .then(() => zcDo(() => { zc.pose = H; return zc.exportWarp(stem); }))
       .then((zip) => downloadBlob(new Blob([zip], { type: "application/zip" }), `${stem}.zip`))
-      .catch((e) => log(String(e.stack || e)));
+      .catch((e) => fail(e, "Export failed"));
     const kind = on ? `B-spline ${g}×${g} ${opts.frame}` : (isAffineHomography(H) ? "affine" : "homography");
     log(`export  ${stem}.zip  NRRD displacement field${nfiles > 1 ? " + Insight .tfm" : ""}  ${kind}  ${state.right.w}×${state.right.h}`);
   }
   $("btn-export-warp").onclick = exportWarp;
+  const exportStem = () => `${state.stem || "zcmir"}`.replace(/[^\w.-]+/g, "_") || "zcmir";
+  /** The moving image's own pixels resampled into the fixed frame at the current pose and spline. */
+  async function exportRegisteredImage(type) {
+    if (!state.left || !state.right) { needPair(); return; }
+    if (job.kind) return;
+    setBusy(true, "resampling…", "export");
+    try {
+      await nextPaint();
+      applyFfd();
+      await zcSync();
+      const H = Float64Array.from(currentH()), { w, h } = state.right;
+      const field = await zcDo(() => { zc.pose = H; return zc.displacement(w, h); });
+      const rgba = warpRgba(state.left.rgba, state.left.w, state.left.h, field, w, h);
+      let blob;
+      if (type === "tif") {
+        const c = channelsOf(rgba), t = new TiffStream();
+        t.addPage(w, h, c, pack(rgba, c));
+        blob = new Blob(t.finish().parts, { type: "image/tiff" });
+      } else {
+        const cv = new OffscreenCanvas(w, h);
+        cv.getContext("2d").putImageData(new ImageData(rgba, w, h), 0, 0);
+        blob = await cv.convertToBlob({ type: "image/png" });
+      }
+      const name = `${exportStem()}_registered.${type}`;
+      downloadBlob(blob, name);
+      notify(`Saved ${name}: the moving image in the fixed image's frame, ${w}×${h}.`, { kind: "ok", key: "export" });
+    } catch (e) { fail(e, "Export failed"); } finally { setBusy(false); }
+  }
+  $("btn-export-png").onclick = () => exportRegisteredImage("png");
+  $("btn-export-tif").onclick = () => exportRegisteredImage("tif");
+  $("btn-export-json").onclick = async () => {
+    if (!state.left || !state.right) { needPair(); return; }
+    try {
+      const H = Float64Array.from(currentH()), sc = await zc.score(H);
+      const on = $("ffd").checked && state.cps;
+      const side = (img) => ({ name: img.name || null, width: img.w, height: img.h });
+      const out = {
+        convention: "H maps moving pixel coordinates to fixed pixel coordinates, row-major 3x3, 1-based pixel centres",
+        moving: side(state.left), fixed: side(state.right), model: state.group, H: Array.from(H), metric: METRIC_KEY[$("metric").value], score: sc.mean,
+        bspline: on ? { lattice: state.cpsGx, frame: $("ffd-frame").value, coefficients: Array.from(state.cps) } : null,
+      };
+      downloadBlob(new Blob([JSON.stringify(out, null, 1)], { type: "application/json" }), `${exportStem()}_transform.json`);
+    } catch (e) { fail(e, "Export failed"); }
+  };
   async function runMatch() {
-    if (!state.left || !state.right || !state.n1) { log("detect first"); return; }
-    setBusy(true, "matching…");
+    if (!state.left || !state.right) { needPair(); return; }
+    if (!state.n1) { notify("Detect keypoints first (step 1).", { kind: "warn" }); return; }
+    clearNotice("weak");
+    setBusy(true, "matching keypoints…");
     try {
       const t0 = performance.now();
       await zcSync();
       const r = await zc.match();
       throwIfCanceled();
+      pushUndo();
       await ingestMatches(state.n1, state.n2, Float64Array.from(r.H));
       log(`match  ${((performance.now() - t0) / 1000).toFixed(2)}s`);
       log(summary(r.H));
+      from("match");
       await applyWarp(true);
       setDock("map");
     } catch (e) {
       if (e.canceled) log("match canceled");
-      else log(String(e.stack || e));
+      else fail(e, "Match failed");
     }
     setBusy(false);
+    if (!undoHeld) warnWeak();
+  }
+  /** Few keypoints agreeing on a pose is how a wrong one looks (src/engine.zig consensus). Say so, and
+   *  offer the search that uses no keypoints. */
+  function warnWeak() {
+    const c = state.consensus;
+    if (stackRun.active || !state.matchJ || !c?.weak) return;
+    notify(`Only ${c.agree} of ${c.of.toLocaleString()} keypoints agree on this pose, so it may be wrong. Check the overlay, or search every rotation and scale without keypoints.`,
+      { kind: "warn", key: "weak", action: { label: "Brute force", run: () => runSweep() } });
   }
   $("btn-rematch").onclick = runMatch;
   // The least-squares model through the matching step's inliers. The inliers stay those of the
@@ -3046,7 +3435,7 @@ async function main() {
       p.push([state.kpsL[i][0], state.kpsL[i][1]]);
       q.push([state.kpsR[j][0], state.kpsR[j][1]]);
     }
-    if (p.length < 3) { log("need ≥3 inliers to refit"); return; }
+    if (p.length < 3) { notify("A refit needs at least 3 inliers.", { kind: "warn" }); return; }
     await zcSync();
     let H = (state.group === "affine" || p.length < 4) ? HAffineFromPts(p, q) : HHomographyFromPts(p, q);
     let why = await zc.fitCheck(H);
@@ -3055,14 +3444,13 @@ async function main() {
       H = HAffineFromPts(p, q);
       why = await zc.fitCheck(H);
     }
-    if (why) { log(`refit from ${p.length} inliers not applied: ${why}`); return; }
+    if (why) { log(`refit from ${p.length} inliers not applied: ${why}`); notify(`The refit from ${p.length} inliers was not applied: ${why}.`, { kind: "warn" }); return; }
     pushUndo();
     state.H0 = H;
     zeroTan();
     writeMatchStats(currentH());
+    from("refit");
     applyWarp(true);
-    state.poseClimbed = false;
-    markNext();
     log(`refit from ${p.length} inliers  ${summary(state.H0)}`);
   };
 
@@ -3074,7 +3462,7 @@ async function main() {
     syncScore();
     if ($("exact-lab")) $("exact-lab").hidden = !/^SMI/.test($("metric").value);
     if (!state.left || !state.right) return;
-    state._ns0 = (await zc.score(identityH())).fwd;
+    state._ns0 = await zc.score(identityH());
     await applyWarp(true);
   };
   $("metric").onchange = onScoreChange;
@@ -3082,7 +3470,7 @@ async function main() {
   if ($("smi-feat")) $("smi-feat").onchange = onScoreChange;
   if ($("map-res")) $("map-res").onchange = () => { syncScore(); if (state.left && state.right) refreshMap(true); };
   if ($("map-cal")) $("map-cal").onchange = () => { syncScore(); if (state.left && state.right) refreshMap(true); };
-  $("reg-mode").onchange = () => { armFlicker(); applyWarp(false); };
+  $("reg-mode").onchange = () => { armFlicker(); if (state.pose) paintReg(); };
   $("min-ov").onchange = () => refreshMap(true);
   $("theme").onchange = () => { theme = +$("theme").value; drawCbar(); renderMaps(); };
   function syncOptimizeUi() {
@@ -3145,12 +3533,13 @@ async function main() {
     applyWarp(true);
   };
   $("btn-stop").onclick = () => requestCancel();
-  $("btn-ident").onclick = () => { pushUndo(); state.H0 = identityH(); zeroTan(); applyWarp(true); };
+  $("btn-ident").onclick = () => { pushUndo(); state.H0 = identityH(); zeroTan(); from("identity"); applyWarp(true); };
   $("btn-reset-tan").onclick = () => { pushUndo(); zeroTan(); applyWarp(true); };
   $("btn-bake").onclick = () => { state.H0 = currentH(); zeroTan(); applyWarp(false); };
   // Snap to the shift-map peak (the translation it stands for, in fixed pixels).
   $("btn-snap").onclick = async () => {
-    if (!state.maps.shift) await refreshMap(false);
+    if (!state.left || !state.right) { needPair(); return; }
+    if (!state.maps.shift) await refreshMap(false, true);
     const m = state.maps.shift;
     if (!m) return;
     await commitPose(mul3(new Float64Array([1, 0, -m.dx, 0, 1, -m.dy, 0, 0, 1]), m.H || currentH()));
@@ -3206,7 +3595,7 @@ async function main() {
     }
     ol.innerHTML = cands.map((c, k) => {
       const lab = `${(c.th * 180 / Math.PI).toFixed(1)}°  ×${c.s.toFixed(3)}`;
-      return `<li data-k="${k}" class="${k === v.applied ? "sel" : ""}${k === 0 ? " best" : ""}" title="Sweep peak #${c.peak}: rotation ${(c.th * 180 / Math.PI).toFixed(2)}°, scale ×${c.s.toFixed(4)}. Click to apply this pose (Ctrl+Z undoes)."><span class="k">${k + 1}</span><span class="lab">${lab}</span><span class="v">${fmtScoreRow(c.score)}</span></li>`;
+      return `<li data-k="${k}" class="${k === v.applied ? "sel" : ""}${k === 0 ? " best" : ""}" title="Sweep peak #${c.peak}: rotation ${(c.th * 180 / Math.PI).toFixed(2)}°, scale ×${c.s.toFixed(4)}. Click to apply this pose (Ctrl+Z undoes)."><span class="k">${k + 1}</span><span class="lab">${lab}</span><span class="v">${fmtScore(c.score)}</span></li>`;
     }).join("");
   }
 
@@ -3225,14 +3614,18 @@ async function main() {
     await applyWarp(true);
   };
   // The side-column plots redraw whenever their box changes (tab switch, splitter, window).
-  if (typeof ResizeObserver === "function") {
+  // (drawing waits for the frame, once per canvas; one without a size is not on screen)
+  {
+    const redraw = {
+      "cv-swarm": () => drawSwarm(), "cv-flex": () => drawTrail(), "cv-left": () => showImages(), "cv-right": () => showImages(),
+      "cv-reg": () => { if (state.pose) paintReg(); }, "cv-map": () => renderMap("shift"), "cv-rs": () => renderMap("rs"), "cv-stack": () => drawStack(),
+    };
+    const due = new Set();
     const ro = new ResizeObserver((ents) => {
-      for (const e of ents) {
-        if (e.target.id === "cv-swarm") drawSwarm();
-        else if (e.target.id === "cv-flex") drawTrail();
-      }
+      if (!due.size) requestAnimationFrame(() => { for (const id of due) redraw[id](); due.clear(); });
+      for (const e of ents) if (e.contentRect.width) due.add(e.target.id);
     });
-    for (const id of ["cv-swarm", "cv-flex"]) if ($(id)) ro.observe($(id));
+    for (const id of Object.keys(redraw)) ro.observe($(id));
   }
   $("trail-list").onclick = (ev) => {
     const li = ev.target.closest("li[data-i]");
@@ -3326,9 +3719,11 @@ async function main() {
   // sweep of the pose score, NMS, a batched Gauss–Newton screen and full climbs of the finalists
   // (spline off; a new pose resets it). The pose changes only when the search scores higher.
   async function runSearch(mode) {
-    if (!state.left || !state.right) { log("need both images"); return; }
-    if (mode === "sweep" && $("metric").value === "NCC") { log("search: the global sweep needs a moment score (SMI, E4 or λmax), not NCC."); return; }
-    setBusy(true, mode === "sweep" ? "sweep…" : "climb…", mode === "sweep" ? "sweep" : "hho");
+    if (!state.left || !state.right) { needPair(); return; }
+    if (job.kind) return;
+    if (mode === "sweep" && $("metric").value === "NCC") { notify("The global sweep needs SMI, E4 or λmax. Change the score in the Refine step.", { kind: "warn" }); return; }
+    clearNotice("weak");
+    setBusy(true, mode === "sweep" ? "searching every rotation and scale…" : "searching around the pose…", mode === "sweep" ? "sweep" : "hho");
     pushUndo();
     setDock("pop");
     state.swarmHist = mode === "cloud" ? { rows: [], best: -Infinity } : null;
@@ -3348,10 +3743,17 @@ async function main() {
       }
       applyFfd();
       drawSwarm();
+      // (the engine refines the winner: nothing is left to do for the pose)
+      if (r.improved) from("brute force");
       await applyWarp(true);
+      if (job.stop && !r.improved) { notify("Brute force stopped. The pose is unchanged.", { key: "search" }); return; }
+      // (a hair better is the same pose, found independently)
+      const same = r.improved && r.prev > 0 && r.score < 1.005 * r.prev;
+      notify(same ? `Brute force arrives at the same pose: score ${fmtScore(r.score)}.` : r.improved ? `Brute force found a better pose: score ${fmtScore(r.score)}${r.prev > 0 ? `, ${(r.score / r.prev).toFixed(r.score > 3 * r.prev ? 1 : 2)}× the previous pose's` : ""}.` : "Brute force found nothing better. The pose is unchanged.",
+        { kind: r.improved ? "ok" : "info", key: "search" });
     } catch (e) {
       if (e.canceled) log("search stopped");
-      else log(String(e.stack || e));
+      else fail(e, "Brute force failed");
     } finally {
       setBusy(false);
     }
@@ -3424,7 +3826,7 @@ async function main() {
     ctx.textBaseline = "middle";
     ctx.fillText(`×${v.sigmas[nS - 1].toFixed(2)}`, pad.l - 4, yAt(nS - 1));
     if (nS > 1) ctx.fillText(`×${v.sigmas[0].toFixed(2)}`, pad.l - 4, yAt(0));
-    if ($("swarm-meta")) $("swarm-meta").textContent = `sweep ${nT}θ × ${nS}σ  best coarse nS ${fmtAxis(hi)}  ${v.top.length} peaks`;
+    if ($("swarm-meta")) $("swarm-meta").textContent = `${nT} rotations × ${nS} scales, ${v.top.length} peaks`;
   }
 
   $("btn-hho-align").onclick = () => (searchMode() === "cloud" ? runHho() : runSweep());
@@ -3485,20 +3887,21 @@ async function main() {
   syncDetector();
 
   async function runDetect() {
-    if (!state.left || !state.right) { log("need both images"); return; }
-    setBusy(true, "detect…", "match");
+    if (!state.left || !state.right) { needPair(); return; }
+    setBusy(true, "detecting keypoints…", "match");
     setDock("kp");
     try {
       await nextPaint();
       const t0 = performance.now();
       await zcSync();
+      state.workedAt = "";
       const d = await zc.detect();
       throwIfCanceled();
       await ingestDetect(d.n1, d.n2);
       log(`detect ${posGiftOn() ? "POS-GIFT" : "GLS-MIFT"}  ${((performance.now() - t0) / 1000).toFixed(2)}s  · Match to correspond`);
     } catch (e) {
       if (e.canceled) log("detect canceled");
-      else log(String(e.stack || e));
+      else fail(e, "Detect failed");
     }
     setBusy(false);
   }
@@ -3512,10 +3915,10 @@ async function main() {
   // opts.global: climb the affine / homography alone even with + B-spline (Auto's first stage;
   // only while the spline is at rest, so the pose shown and the pose climbed agree).
   async function runGrad(opts = {}) {
-    if (!state.left || !state.right) return;
+    if (!state.left || !state.right) { needPair(); return; }
     if (dockName() === "kp") setDock("map");
     const withSpline = $("ffd").checked && !opts.global;
-    setBusy(true, withSpline ? `${state.group} + spline ascent…` : `${state.group} ascent…`, "grad");
+    setBusy(true, withSpline ? `refining the ${state.group} and spline…` : `refining the ${state.group}…`, "grad");
     try {
       await nextPaint();
       applyFfd();
@@ -3524,6 +3927,7 @@ async function main() {
       }
       const H = Float64Array.from(currentH());
       await zcDo(() => { zc.configure({ ...appSettings(), ffd: withSpline }); setCpsNow(); zc.pose = H; });
+      pushUndo();
       const r = await zc.climb();
       state.H0 = Float64Array.from(r.H);
       zeroTan();
@@ -3532,11 +3936,11 @@ async function main() {
         if (state.cps && cps.length === state.cps.length) state.cps = Float32Array.from(cps);
       }
       applyFfd();
+      from("refined");
       await applyWarp(true);
-      state.poseClimbed = true;
     } catch (e) {
       if (e.canceled) log("ascent stopped");
-      else log(String(e.stack || e));
+      else fail(e, "Refine failed");
     } finally {
       setBusy(false);
     }
@@ -3544,26 +3948,30 @@ async function main() {
   $("btn-grad").onclick = () => runGrad();
 
   async function runAuto() {
-    if (!state.left || !state.right) { log("need both images"); return; }
+    if (!state.left || !state.right) { needPair(); return; }
     if (job.kind) return;
+    clearNotice("weak");
     try {
-      markAuto("detect");
-      await runDetect();
-      if (job.stop || !state.n1) return;
-      markAuto("match");
-      await runMatch();
-      if (job.stop || !state.matchJ) return;
-      markAuto("climb");
-      // Coarse to fine: the global model first, then the spline together with it (Match left the
-      // spline at rest, so the first stage climbs exactly the pose on screen).
-      const spline = $("ffd").checked;
-      await runGrad({ global: spline });
-      if (!spline || job.stop) return;
-      log(`${state.group} climbed · adding the spline`);
-      await runGrad();
+      await oneUndo(async () => {
+        markAuto("detect");
+        await runDetect();
+        if (job.stop || !state.n1) return;
+        markAuto("match");
+        await runMatch();
+        if (job.stop || !state.matchJ) return;
+        markAuto("climb");
+        // Coarse to fine: the global model first, then the spline together with it (Match left the
+        // spline at rest, so the first stage climbs exactly the pose on screen).
+        const spline = $("ffd").checked;
+        await runGrad({ global: spline });
+        if (!spline || job.stop) return;
+        log(`${state.group} climbed · adding the spline`);
+        await runGrad();
+      });
     } finally {
       markAuto("");
     }
+    if (!job.stop) warnWeak();
   }
   $("btn-auto").onclick = runAuto;
 
@@ -3578,7 +3986,7 @@ async function main() {
     try { await applyWarp(true); }
     finally { state._restoring = false; }
     drawTrail();
-    $("flex-meta").textContent = trailCaption(p, "  restored");
+    $("flex-meta").textContent = trailShort(i);
   }
 
   $("cv-flex").addEventListener("pointerdown", (ev) => {
@@ -3634,7 +4042,7 @@ async function main() {
   $("cv-flex").addEventListener("mousemove", (ev) => {
     const i = hitTrail(ev.clientX);
     const p = state.trail[i];
-    if (p) $("flex-meta").textContent = trailCaption(p, "  · click to restore · wheel zoom · drag pan");
+    if (p) $("flex-meta").textContent = trailShort(state.trail.indexOf(p));
   });
   if ($("btn-flex-reset")) $("btn-flex-reset").onclick = () => resetTrailView();
   syncTweakUi();
@@ -3644,13 +4052,19 @@ async function main() {
 
   // Programmatic pipeline for the benchmark and the console. Images are
   // { rgba, w, h }; H maps moving (left) → fixed (right) pixels, 1-based.
+  // Calls made while images are still opening wait for them (the buttons are locked meanwhile).
+  const onceOpen = (fn) => async (...args) => {
+    while (job.kind === "open") await new Promise((done) => setTimeout(done, 10));
+    return fn(...args);
+  };
   Object.assign(window.cmir, {
-    async loadImages(moving, fixed) {
+    loadImages: onceOpen(async (moving, fixed) => {
       resetPairState();
       await ingest("left", moving);
       await ingest("right", fixed);
-    },
-    runDetect, runMatch, runGrad, runAuto, runSweep, runHho,
+    }),
+    runDetect: onceOpen(runDetect), runMatch: onceOpen(runMatch), runGrad: onceOpen(runGrad), runAuto: onceOpen(runAuto),
+    runSweep: onceOpen(runSweep), runHho: onceOpen(runHho),
     currentH: () => Float64Array.from(currentH()),
     state, zc,
     idle: () => requestGpu({}),
@@ -3685,7 +4099,7 @@ async function main() {
   /** Decoded slices (and their preprocessed work images) are kept up to this many bytes, least
    *  recently used first out; the slice pair on screen always stays. */
   const CACHE_BYTES = 768 << 20;
-  const sliceBytes = (img) => (img ? img.rgba.length + (img.baked ? img.baked.rgba.length : 0) : 0);
+  const sliceBytes = (img) => (img ? img.rgba.length + (img.baked ? 4 * img.baked.view.w * img.baked.view.h : 0) : 0);
   function trimCache() {
     const keep = new Set(stack.i >= 0 ? [stack.mov[stack.i], stack.fix[stack.i]] : []);
     let total = 0;
@@ -3707,18 +4121,18 @@ async function main() {
     e = { img: null, p: null };
     e.p = (async () => {
       const blob = item.file || await (await fetch(item.url)).blob();
-      e.img = Object.assign(await fileToRgba(blob, false), { name: item.name });
+      e.img = await readImage(blob, { page: item.page || 0, maxPx, name: item.name });
       trimCache();
       return e.img;
     })();
-    e.p.catch(() => stack.cache.delete(item));
+    e.p.catch(() => stack.cache.delete(item));  // (whoever asked for it reports it)
     stack.cache.set(item, e);
     return e.p;
   }
   /** Decode the slices around i ahead of time, so stepping and playing do not wait on decoding. */
   function prefetch(i) {
     for (const k of [i + 1, i - 1, i + 2, i + 3]) {
-      if (k >= 0 && k < stackN()) { decodeSlice(stack.mov[k]); decodeSlice(stack.fix[k]); }
+      if (k >= 0 && k < stackN()) for (const item of [stack.mov[k], stack.fix[k]]) decodeSlice(item).catch(() => {});
     }
   }
   /** The preprocessing that a cached work image was made with. */
@@ -3728,7 +4142,7 @@ async function main() {
     await zc.setImage(which === "left" ? 0 : 1, img.rgba, img.w, img.h);
     const key = prepKey();
     if (img.baked && img.bakedKey === key) { state[which] = img.baked; return; }
-    state[which] = { ...img, srcRgba: img.rgba };
+    state[which] = { ...img, baked: null };
     await bakeSide(which);
     img.baked = state[which];
     img.bakedKey = key;
@@ -3757,7 +4171,9 @@ async function main() {
   });
 
   function setStack(which, items) {
+    for (const k of ["weak", "search", "export"]) clearNotice(k);
     stack[which] = items.slice().sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+    clearUndo();
     if (which === "mov") makeThumbs();
     stack.res = [];
     stack.i = -1;
@@ -3769,15 +4185,18 @@ async function main() {
     el.title = list.map((x) => x.name).join("\n");
     el.classList.toggle("set", list.length > 0);
     if (stack.mov.length && stack.fix.length && stack.mov.length !== stack.fix.length) {
-      log(`the stacks differ in length (${stack.mov.length} moving, ${stack.fix.length} fixed): using the first ${stackN()} of each`);
+      notify(`The stacks differ in length (${stack.mov.length} moving, ${stack.fix.length} fixed): the first ${stackN()} of each are used.`, { kind: "warn", key: "lengths" });
     }
     syncStackUi();
   }
-  const openStack = async (which, input) => {
-    setStack(which, [...input.files].filter((f) => f.type.startsWith("image/")).map((f) => ({ name: f.name, file: f })));
-    input.value = "";
+  /** Files as one side's stack: an image per file, or the pages of a multi-page TIFF. */
+  async function openSlices(which, files) {
+    const items = await opening(files.length === 1 ? files[0].name : `the ${files.length} files`, () => slicesOf(files.filter(isImageFile)));
+    if (!items?.length) return;
+    setStack(which, items);
     if (stackN()) await navTo(0);
-  };
+  }
+  const openStack = (which, input) => { const files = [...input.files]; input.value = ""; return openSlices(which, files); };
   $("btn-stack-left").onclick = () => $("file-stack-left").click();
   $("btn-stack-right").onclick = () => $("file-stack-right").click();
   $("file-stack-left").onchange = () => openStack("mov", $("file-stack-left"));
@@ -3804,6 +4223,9 @@ async function main() {
     await commitSlice();
     const [a, b] = await Promise.all([decodeSlice(stack.mov[i]), decodeSlice(stack.fix[i])]);
     stack.i = i;
+    clearUndo();
+    clearNotice("weak");
+    state.truth = null;
     // the previous slice's keypoints, matches, score history and map preview do not apply
     state.trail = [];
     state.trailSel = -1;
@@ -3818,6 +4240,8 @@ async function main() {
     await loadSide("left", a);
     await loadSide("right", b);
     stack.loaded = true;
+    state.consensus = state.now = null;
+    state.poseKeyed = false;
     const app = $("app");
     app.dataset.images = "2";
     app.dataset.left = app.dataset.right = "1";
@@ -3831,7 +4255,7 @@ async function main() {
       state.cpsGrad = null;
     }
     state.poseClimbed = !!r;
-    state._ns0 = (await zc.score(identityH())).fwd;
+    state._ns0 = await zc.score(identityH());
     writeMatchStats(currentH());
     showImages();
     drawTrail();
@@ -3862,7 +4286,7 @@ async function main() {
         stack.pending = null;
         if (t !== stack.i || !stack.loaded) await goToSlice(t, settle);
       }
-    } finally { stack.nav = false; }
+    } catch (e) { stack.pending = null; stopPlay(); fail(e, "Could not open the slice"); } finally { stack.nav = false; }
   }
   const userNav = (i) => { stopPlay(); navTo(i); };
 
@@ -3976,7 +4400,8 @@ async function main() {
     for (let k = 1; k < from; k++) if (stack.res[k] && stack.res[k - 1] && stack.res[k].mw) jumps.push(poseGap(stack.res[k], stack.res[k].H, [stack.res[k - 1].H]));
     try {
       for (let i = from; i < n && !stackRun.stop; i++) {
-        stackRun.msg = `slice ${i + 1}/${n}`;
+        stackRun.msg = `slice ${i + 1} of ${n}`;
+        stackRun.part = (i - from) / (n - from);
         const prev = stack.res[i - 1];
         const how = every || !prev ? "keypoints" : "carry";
         let r = await registerSlice(i, how);
@@ -4006,6 +4431,7 @@ async function main() {
           const cur = stack.res[i], next = stack.res[i + 1];
           if (!cur || !next) continue;
           stackRun.msg = `polishing slice ${i + 1}`;
+          stackRun.part = (n - 1 - i) / (n - from);
           const r = await registerSlice(i, "carry", next.H);
           if (stackRun.stop) break;
           if (r.score > cur.score * (1 + 1e-4)) {  // a real gain, not round-off
@@ -4017,17 +4443,22 @@ async function main() {
         }
         log(`polish: ${better} slice${better === 1 ? "" : "s"} improved`);
       }
-    } finally {
+    } catch (e) { fail(e, "The stack stopped"); } finally {
       Object.assign(stackRun, { active: false, msg: "" });
       setBusy(false);
       syncStackUi();
+      const off = trend().flag.filter(Boolean).length;
+      if (done && !stackRun.stop) {
+        notify(`${done} slice${done === 1 ? "" : "s"} registered in ${((performance.now() - t0) / 1000).toFixed(1)} s.${off ? ` ${off} ${off === 1 ? "is" : "are"} off the trend of ${off === 1 ? "its" : "their"} neighbours.` : ""}`,
+          { kind: off ? "warn" : "ok", key: "stack", action: off ? { label: "Show the slices", run: () => setDock("stack", true) } : null });
+      }
       log(`stack: ${done} slice${done === 1 ? "" : "s"} in ${((performance.now() - t0) / 1000).toFixed(1)} s${redetected ? `, ${redetected} re-detected` : ""}${stackRun.stop ? " (stopped)" : ""}`);
     }
   }
   async function redoSlice(how) {
     const i = stack.i;
     if (i < 0 || job.kind || stackRun.active) return;
-    if (how === "carry" && !stack.res[i - 1]) { log("the previous slice has no transform yet"); return; }
+    if (how === "carry" && !stack.res[i - 1]) { notify("The previous slice has no transform yet.", { kind: "warn" }); return; }
     Object.assign(stackRun, { active: true, stop: false, msg: `slice ${i + 1}` });
     try {
       const r = await registerSlice(i, how);
@@ -4114,20 +4545,30 @@ async function main() {
   };
   document.querySelectorAll('input[name="stack-init"]').forEach((r) => { r.onchange = syncStackUi; });
   window.addEventListener("keydown", (ev) => {
-    if (!stackOn() || typingTarget(ev.target)) return;
-    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (typingTarget(ev) || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const free = !tweakOn();  // arrows edit the pose while edit pose is on
+    const key = ev.key.toLowerCase();
+    if (free && key === "v") {
+      // the next way to show both images
+      const sel = $("reg-mode"), all = [...sel.options].map((o) => o.value).filter((v) => !["warp", "fixed"].includes(v));
+      ev.preventDefault();
+      sel.value = all[(all.indexOf(sel.value) + (ev.shiftKey ? -1 : 1) + all.length) % all.length];
+      sel.dispatchEvent(new Event("change"));
+      return;
+    }
+    if (free && ev.key.length === 1 && "omf".includes(key)) {
+      ev.preventDefault();
+      const view = { o: "overlay", m: "moving", f: "fixed" }[key];
+      document.querySelector(`input[name="stack-view"][value="${view}"]`).checked = true;
+      setStackView(view);
+      return;
+    }
+    if (!stackOn()) return;
     if (ev.key === "PageDown" || (free && ev.key === "ArrowRight")) { ev.preventDefault(); userNav(stack.i + 1); }
     else if (ev.key === "PageUp" || (free && ev.key === "ArrowLeft")) { ev.preventDefault(); userNav(stack.i - 1); }
     else if (ev.key === "Home") { ev.preventDefault(); userNav(0); }
     else if (ev.key === "End") { ev.preventDefault(); userNav(stackN() - 1); }
     else if (ev.key === " " && free) { ev.preventDefault(); togglePlay(); }
-    else if (free && "omf".includes(ev.key.toLowerCase()) && ev.key.length === 1) {
-      ev.preventDefault();
-      const view = { o: "overlay", m: "moving", f: "fixed" }[ev.key.toLowerCase()];
-      document.querySelector(`input[name="stack-view"][value="${view}"]`).checked = true;
-      setStackView(view);
-    }
   });
 
   function transformsJson() {
@@ -4186,7 +4627,7 @@ async function main() {
     if (job.kind || stackRun.active) return;
     await commitSlice();
     const ks = Array.from({ length: stackN() }, (_, k) => k).filter((k) => stack.res[k]);
-    if (!ks.length) { log("no registered slices to export"); return; }
+    if (!ks.length) { notify("No slice is registered yet. Press Register stack first.", { kind: "warn" }); return; }
     const tif = $("stack-format").value === "tif", withFixed = $("stack-with-fixed").checked;
     const back = stack.i;
     Object.assign(stackRun, { active: true, stop: false });
@@ -4238,7 +4679,7 @@ async function main() {
       files.push({ name: "stack_transforms.json", parts: [new TextEncoder().encode(transformsJson())] });
       downloadBlob(zipStore(files), "registered_stack.zip");
       log(`export: ${ks.length} registered slice${ks.length === 1 ? "" : "s"} as ${tif ? "TIFF stack" : "PNG files"}${withFixed ? " with the fixed stack" : ""} in ${((performance.now() - t0) / 1000).toFixed(1)} s${ks.length < stackN() ? ` (${stackN() - ks.length} not registered, left out)` : ""}`);
-    } catch (e) { log(String(e.stack || e)); } finally {
+    } catch (e) { fail(e, "Export failed"); } finally {
       Object.assign(stackRun, { active: false, msg: "" });
       setBusy(false);
       await zcSync();
@@ -4247,6 +4688,19 @@ async function main() {
   }
   $("btn-stack-warped").onclick = exportRegistered;
 
+  /** What tells the names of a list apart: each without the start and end they all share. */
+  function ownParts(names) {
+    if (names.length < 2) return names;
+    const shared = (list) => {
+      let k = 0;
+      while (k < list[0].length && list.every((s) => s[k] === list[0][k])) k++;
+      while (k > 0 && /\d/.test(list[0][k - 1])) k--;  // (whole numbers)
+      return k;
+    };
+    const a = shared(names), rest = names.map((s) => s.slice(a)), b = shared(rest.map((s) => [...s].reverse().join("")));
+    const own = rest.map((s) => s.slice(0, s.length - b));
+    return own.every(Boolean) ? own : names;
+  }
   const METHOD = { keypoints: "keypoints", carry: "carried", edited: "edited" };
   /** Moving-slice thumbnails for the timeline: the browser decodes each straight to ~96 px high, one
    *  at a time in the background; a newer stack cancels the run. */
@@ -4261,7 +4715,9 @@ async function main() {
       const item = stack.mov[k];
       try {
         const blob = item.file || await (await fetch(item.url)).blob();
-        stack.thumbs[k] = await createImageBitmap(blob, { resizeHeight: 96, resizeQuality: "medium" });
+        // (a TIFF page is decoded by the app, anything else straight to the small size)
+        const src = item.page != null && !blob.type.match(/png|jpe?g|webp/) ? await readImage(blob, { page: item.page, maxPx }).then((m) => new ImageData(m.rgba, m.w, m.h)) : blob;
+        stack.thumbs[k] = await createImageBitmap(src, { resizeHeight: 96, resizeQuality: "medium" });
       } catch { /* no thumbnail for this slice */ }
       if (gen !== stack.gen) return;
       if (k % 4 === 3 || k === stack.mov.length - 1) drawStack();
@@ -4293,7 +4749,7 @@ async function main() {
     if (n) {
       const head = document.createElement("li");
       head.className = "head";
-      for (const [cls, text, tip] of [["k", "#", ""], ["lab", "moving → fixed", ""], ["v", "score", "the registration score of the slice pair"],
+      for (const [cls, text, tip] of [["k", "#", ""], ["lab", "file", "what tells the slices' file names apart (the whole names: point at a row)"], ["v", "score", "the registration score of the slice pair"],
         ["d", "Δ", "change from the previous slice's score"], ["t", "off-trend", "how far the pose is from its neighbours' mean (moving-image corners, fixed px)"], ["m", "how", ""]]) {
         const sp = document.createElement("span");
         sp.className = cls;
@@ -4303,6 +4759,7 @@ async function main() {
       }
       ol.append(head);
     }
+    const movOwn = ownParts(stack.mov.slice(0, n).map((f) => f.name)), fixOwn = ownParts(stack.fix.slice(0, n).map((f) => f.name));
     for (let k = 0; k < n; k++) {
       const r = stack.res[k], prev = stack.res[k - 1];
       const d = r && prev && prev.score > 0 ? (r.score / prev.score - 1) * 100 : null;
@@ -4310,7 +4767,7 @@ async function main() {
       li.classList.toggle("sel", k === i);
       const cell = (cls, text) => { const s = document.createElement("span"); s.className = cls; s.textContent = text; li.append(s); return s; };
       cell("k", String(k + 1));
-      cell("lab", `${stack.mov[k].name} → ${stack.fix[k].name}`).title = `${stack.mov[k].name} → ${stack.fix[k].name}`;
+      cell("lab", movOwn[k] === fixOwn[k] ? movOwn[k] : `${movOwn[k]} → ${fixOwn[k]}`).title = `${stack.mov[k].name} → ${stack.fix[k].name}`;
       cell("v", r ? fmtScore(r.score) : "—");
       const dc = cell("d", d == null ? "" : `${d >= 0 ? "+" : ""}${d.toFixed(1)}%`);
       if (d != null && d < -drop) dc.classList.add("bad");
@@ -4341,7 +4798,7 @@ async function main() {
     const css = getComputedStyle(document.documentElement);
     g.font = "11px ui-sans-serif, system-ui";
     g.fillStyle = css.getPropertyValue("--faint");
-    if (!n) { g.textBaseline = "middle"; g.fillText("open a moving and a fixed stack (several images each), or pick the stack example", 4, H / 2); return; }
+    if (!n) { g.textBaseline = "middle"; g.fillText("open a moving and a fixed stack: several images each, or a multi-page TIFF", 4, H / 2); return; }
     const color = { keypoints: css.getPropertyValue("--accent"), carry: css.getPropertyValue("--data"), edited: "#b48ead" };
     const bad = css.getPropertyValue("--bad");
     const max = Math.max(1e-12, ...stack.res.filter(Boolean).map((r) => r.score));
@@ -4395,13 +4852,12 @@ async function main() {
         (trend().flag[k] ? "\nflagged: off the trend of its neighbours" : "") +
         "\nbars: gold keypoints · blue carried · purple edited · grey not yet · red underline: flagged";
     });
-    window.addEventListener("resize", drawStack);
   }
 
   // Programmatic stacks (tests, the console): lists of URLs or Files / Blobs, slice order as given
   // (natural sort by name, as for opened files).
   Object.assign(window.cmir, {
-    async openStack(moving, fixed) {
+    openStack: onceOpen(async (moving, fixed) => {
       setMode("stack");
       const items = (list) => list.map((x, k) => (typeof x === "string"
         ? { name: `${String(k + 1).padStart(4, "0")}_${x.split("/").pop()}`, url: x }
@@ -4409,7 +4865,7 @@ async function main() {
       setStack("mov", items(moving));
       setStack("fix", items(fixed));
       await navTo(0);
-    },
+    }),
     registerStack: (from = 0) => runStack(from),
     stackResults: () => ({
       n: stackN(), i: stack.i, trend: trend(),
@@ -4442,13 +4898,13 @@ async function main() {
       if (p.type === "stack") { await loadStackPreset(p); return; }
       setMode("pair");
       const load = async (url) => {
-        const img = await fileToRgba(await (await fetch(`./presets/${url}`)).blob(), false);
-        return Object.assign(img, { name: url.split("/")[0] + "/" + url.split("/")[1] });
+        const res = await fetch(`./presets/${url}`);
+        if (!res.ok) throw new Error(`${url}: ${res.status} ${res.statusText}`);
+        return readImage(await res.blob(), { maxPx, name: url });
       };
-      setBusy(true, "loading example…");
+      setBusy(true, "loading example…", "open");
       try {
         const [a, b] = await Promise.all([load(p.moving), load(p.fixed)]);
-        setBusy(false);
         if (p.model) setGroup(p.model);
         resetPairState();
         state.stem = p.id;
@@ -4456,15 +4912,18 @@ async function main() {
         await ingest("left", a);
         await ingest("right", b);
         log(`example ${p.group} · ${p.name}${p.truth ? "  (ground truth known)" : ""} · press Auto`);
-      } catch (e) { setBusy(false); log(String(e.stack || e)); }
+      } catch (e) { fail(e, "Could not load the example"); } finally { setBusy(false); }
     };
   } catch { $("preset").hidden = true; }
   log("open or drop a moving and a fixed image (two files dropped together: moving, then fixed), or pick an example");
 }
 
 main().catch((e) => {
-  const msg = String(e.stack || e);
-  log(msg);
+  log(String(e.stack || e));
   $("adapter").textContent = "failed";
+  // nothing works without the engine: say why where the images would go
+  $("app").dataset.failed = "1";
+  $("welcome-title").textContent = "zcmir cannot start here";
+  $("welcome-text").textContent = e.message || String(e);
   console.error(e);
 });

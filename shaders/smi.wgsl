@@ -39,6 +39,9 @@ struct U {
 // a second direction's outputs (moments_coefs, gather_sel: both directions of the GPU climb in one dispatch)
 @group(0) @binding(14) var<storage, read_write> out_c: array<f32>;
 @group(0) @binding(15) var<storage, read_write> out_d: array<f32>;
+// tangent_grad's generators (zero past the group's tangents): a uniform, as the kernel's other
+// eight bindings are already every storage buffer a default-limits device (most phones) allows
+@group(0) @binding(16) var<uniform> gens: array<mat3x3f, 8>;
 
 const N_MOM: u32 = 45u;
 // Per-pose gradient coefficients: W (16), μ_B (4), M (16), μ_A (4), then
@@ -829,7 +832,14 @@ fn f_to_z(f: f32, d1: f32, d2: f32) -> f32 {
 //   F = ((n_eff − nf − 1) / nf) · V / (nf − V),  F ~ F(nf², nf (n_eff − nf − 1)) under independence.
 // Overlaps with n_eff ≤ 10 score 0; this replaces the 8 % zero-lag floor.
 // u.n_keys: nf when a plan leaves the fourth feature's planes out (0: four features).
-fn combine_cell(t: u32, area: f32) {
+//
+// `mode` is a literal at every entry point (u.gx for the SMI scores, MODE_E4, MODE_LMAX): a
+// kernel holds one score family's code only. Compilers inline everything, and the families
+// together took several times as long to build as the one a user runs.
+const MODE_SMI: u32 = 0u;
+const MODE_E4: u32 = 2u;
+const MODE_LMAX: u32 = 3u;
+fn combine_cell(t: u32, area: f32, mode: u32) {
     let nf = select(4u, u.n_keys, u.n_keys != 0u);
     let nn = map_w() * map_h();
     let n = corr_at(0u, t, nn);
@@ -839,12 +849,12 @@ fn combine_cell(t: u32, area: f32) {
     if (calib) { floor_n = f32(u.min_n); }
     if (n < floor_n || (calib && neff <= 10.0)) { out_a[t] = 0.0; return; }
     let den = max(n, 1e-8);
-    // Copula scores (u.gx 2: E4 on the first 25 planes, 3: λmax on all 45): n × MI.
-    if (u.gx >= 2u) {
+    // Copula scores (E4 on the first 25 planes, λmax on all 45): n × MI.
+    if (mode != MODE_SMI) {
         var mm: array<f32, 45>;
-        let cnt = select(25u, 45u, u.gx == 3u);
+        let cnt = select(25u, 45u, mode == MODE_LMAX);
         for (var k = 1u; k < cnt; k++) { mm[k] = corr_at(k, t, nn) / den; }
-        out_a[t] = n * copula_score(&mm, u.gx, u.ridge);
+        out_a[t] = n * copula_score(&mm, mode, u.ridge);
         return;
     }
     var ma: array<f32, 4>;
@@ -914,24 +924,29 @@ fn combine_cell(t: u32, area: f32) {
     out_a[t] = select(0.0, score, score == score);
 }
 
-@compute @workgroup_size(256)
-fn combine(@builtin(global_invocation_id) gid: vec3u) {
-    if (gid.x >= map_w() * map_h()) { return; }
-    combine_cell(gid.x, u.mean);
-}
-
-// combine with the correlation area read on the GPU: area = max(1, in_c[u.plane] · u.scale)
+// The correlation area is read on the GPU: area = max(1, in_c[u.plane] · u.scale)
 // (in_c[u.plane] = the pair's correlation area in pixels, u.scale = cells per pixel², i.e.
 // 1 / g² for a shift map on a g-px grid and 1 for a log-polar map).
+fn combine_at(t: u32, mode: u32) {
+    if (t >= map_w() * map_h()) { return; }
+    combine_cell(t, max(1.0, in_c[u.plane] * u.scale), mode);
+}
 @compute @workgroup_size(256)
-fn combine_p(@builtin(global_invocation_id) gid2: vec3u, @builtin(num_workgroups) nwg: vec3u) {
-    let gid = vec3u(flat_index(gid2, nwg), 0u, gid2.z);
-    if (gid.x >= map_w() * map_h()) { return; }
-    combine_cell(gid.x, max(1.0, in_c[u.plane] * u.scale));
+fn combine_p(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+    combine_at(flat_index(gid, nwg), MODE_SMI);
+}
+@compute @workgroup_size(256)
+fn combine_p_e4(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+    combine_at(flat_index(gid, nwg), MODE_E4);
+}
+@compute @workgroup_size(256)
+fn combine_p_lmax(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+    combine_at(flat_index(gid, nwg), MODE_LMAX);
 }
 
-// Autocorrelation of the 4 feature planes (u.w × u.h) at lags |dx|, |dy| ≤ 8,
-// one workgroup per lag (17² = 289). out[lag * 4 + i] = Σ_x f_i(x) f_i(x + τ) / count.
+// Autocorrelation of the 4 feature planes (u.w × u.h) at lags |dx|, |dy| ≤ 8 (17² = 289).
+// out[lag * 4 + i] = Σ_x f_i(x) f_i(x + τ) / count. One workgroup per lag of the first 145, the
+// zero lag last: lags τ and −τ sum the same pairs, so each also writes its opposite's (288 − lag).
 @compute @workgroup_size(256)
 fn feat_acf(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u) {
     let dx = i32(wid.x % 17u) - 8;
@@ -965,12 +980,10 @@ fn feat_acf(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid
         workgroupBarrier();
         k = k / 2u;
     }
-    if (lid.x == 0u) {
-        let c = max(sh[0], 1.0);
-        out_a[wid.x * 4u] = shv[0].x / c;
-        out_a[wid.x * 4u + 1u] = shv[0].y / c;
-        out_a[wid.x * 4u + 2u] = shv[0].z / c;
-        out_a[wid.x * 4u + 3u] = shv[0].w / c;
+    if (lid.x < 4u) {
+        let v = shv[0][lid.x] / max(sh[0], 1.0);
+        out_a[wid.x * 4u + lid.x] = v;
+        out_a[(288u - wid.x) * 4u + lid.x] = v;
     }
 }
 
@@ -981,7 +994,7 @@ fn overlap_moments(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_
     @builtin(num_workgroups) nwg: vec3u) {
     let nPose = max(u.n_keys, 1u);
     if (wid.z >= nPose) { return; }
-    let pose = wid.z;
+    let pose = u.n + wid.z;  // (u.n: the dispatch's first pose)
     let dhw = hw();
     if (lid.x == 0u) {
         let H0 = loadHAt_c(pose * 9u);
@@ -1130,7 +1143,7 @@ fn tangent_grad(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id)
     @builtin(num_workgroups) nwg: vec3u) {
     let nPose = max(u.n, 1u);
     if (wid.z >= nPose) { return; }
-    let pose = wid.z;
+    let pose = u.n_keys + wid.z;  // (u.n_keys: the dispatch's first pose)
     let dhw = hw();
     let e0 = pose * N_COEF;
     if (lid.x == 0u) {
@@ -1143,14 +1156,7 @@ fn tangent_grad(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id)
     workgroupBarrier();
     let Hi = matFrom9(9u);
     if (lid.x < 8u) {
-        // the generator (zero past the group's tangents) as a column-major mat3
-        let o = lid.x * 9u;
-        let G = mat3x3f(
-            vec3f(in_d[o], in_d[o + 3u], in_d[o + 6u]),
-            vec3f(in_d[o + 1u], in_d[o + 4u], in_d[o + 7u]),
-            vec3f(in_d[o + 2u], in_d[o + 5u], in_d[o + 8u]),
-        );
-        tg_M[lid.x] = (Hi * G) * -1.0;
+        tg_M[lid.x] = (Hi * gens[lid.x]) * -1.0;
     }
     workgroupBarrier();
     let W0 = tg_c[0]; let W1 = tg_c[1]; let W2 = tg_c[2]; let W3 = tg_c[3];
@@ -1808,13 +1814,9 @@ fn mcScore(lane: u32, pose: u32, v: f32) {
 // written to out[pose · N_COEF ..] and its score to the score output [pose] (NO_SCORE when
 // undefined). u.plane: 1 exact whitening (u.ridge), 0 global.
 // Too little overlap or a failed whitening leaves the coefficients zero, as on the host.
-// u.gx 2 / 3: the copula scores E4 / λmax instead (moments.zig copulaFromMoments): their
+// moments_coefs_e4 / _lmax: the copula scores instead (moments.zig copulaFromMoments): their
 // gradient by central differences in the sums, one sum per thread, as generic coefficients.
-@compute @workgroup_size(64)
-fn moments_coefs(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
-    let pose = wid.x;
-    let lane = wid.y;
-    if (pose >= select(u.cw, u.ch, lane == 1u)) { return; }
+fn mc_sums(lane: u32, pose: u32, lid: u32) {
     if (lid < N_MOM) {
         var s = 0.0;
         let np = select(u.n, u.n_keys, lane == 1u);
@@ -1822,10 +1824,25 @@ fn moments_coefs(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_in
         sh[lid] = s;
     }
     workgroupBarrier();
-    if (u.gx >= 2u) {
-        mc_copula(lane, pose, lid);
-        return;
-    }
+}
+@compute @workgroup_size(64)
+fn moments_coefs_e4(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
+    if (wid.x >= select(u.cw, u.ch, wid.y == 1u)) { return; }
+    mc_sums(wid.y, wid.x, lid);
+    mc_copula(wid.y, wid.x, lid, MODE_E4);
+}
+@compute @workgroup_size(64)
+fn moments_coefs_lmax(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
+    if (wid.x >= select(u.cw, u.ch, wid.y == 1u)) { return; }
+    mc_sums(wid.y, wid.x, lid);
+    mc_copula(wid.y, wid.x, lid, MODE_LMAX);
+}
+@compute @workgroup_size(64)
+fn moments_coefs(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
+    let pose = wid.x;
+    let lane = wid.y;
+    if (pose >= select(u.cw, u.ch, lane == 1u)) { return; }
+    mc_sums(lane, pose, lid);
     if (lid != 0u) { return; }
     let o = pose * N_COEF;
     for (var k = 0u; k < N_COEF; k++) { mcCoef(lane, o + k, 0.0); }
@@ -1937,17 +1954,17 @@ fn gather_sel(@builtin(local_invocation_index) lid: u32) {
     if (lid < 9u) { out_b[lid] = in_f[k * 9u + lid]; }
 }
 
-// ── the copula scores' coefficients (moments_coefs, u.gx 2 / 3) ──
+// ── the copula scores' coefficients (moments_coefs_e4, moments_coefs_lmax) ──
 
 var<workgroup> mc_g: array<f32, 45>;
 
 // n · I of the sums in `st` (I: copula_score of the sums over n; 0 when undefined)
-fn mc_copula_score(st: ptr<function, array<f32, 45>>) -> f32 {
+fn mc_copula_score(st: ptr<function, array<f32, 45>>, mode: u32) -> f32 {
     let n = (*st)[0];
     if (!(n >= 12.0)) { return 0.0; }
     var m: array<f32, 45>;
     for (var k = 1u; k < N_MOM; k++) { m[k] = (*st)[k] / n; }
-    let I = copula_score(&m, u.gx, u.ridge);
+    let I = copula_score(&m, mode, u.ridge);
     return select(0.0, n * I, abs(I) < 1e30);
 }
 
@@ -1955,20 +1972,20 @@ fn mc_copula_score(st: ptr<function, array<f32, 45>>) -> f32 {
 // (central differences, step 1e-3 of the sum's scale: f32 needs a larger step than the host's
 // 1e-5 in f64); thread 0 then writes the generic coefficients (moments.zig copulaFromMoments)
 // and, for λmax, the Gauss–Newton weight Q (copula.wgsl copula_lmax_q).
-fn mc_copula(lane: u32, pose: u32, lid: u32) {
-    let used = select(N_MOM, 25u, u.gx == 2u);
+fn mc_copula(lane: u32, pose: u32, lid: u32, mode: u32) {
+    let used = select(N_MOM, 25u, mode == MODE_E4);
     var st: array<f32, 45>;
     for (var k = 0u; k < N_MOM; k++) { st[k] = sh[k]; }
     let n = st[0];
-    let s0 = mc_copula_score(&st);
+    let s0 = mc_copula_score(&st, mode);
     var gk = 0.0;
     if (lid < used && n >= 12.0 && s0 != 0.0) {
         let h = 1e-3 * max(max(abs(st[lid]), 1e-3 * n), 1e-6);
         let v = st[lid];
         st[lid] = v + h;
-        let up = mc_copula_score(&st);
+        let up = mc_copula_score(&st, mode);
         st[lid] = v - h;
-        let dn = mc_copula_score(&st);
+        let dn = mc_copula_score(&st, mode);
         st[lid] = v;
         gk = (up - dn) / (2.0 * h);
     }
@@ -1989,7 +2006,7 @@ fn mc_copula(lane: u32, pose: u32, lid: u32) {
     for (var k = 0u; k < N_MOM; k++) { mcCoef(lane, o + G0 + k, mc_g[k]); }
     mcCoef(lane, o + COEF_FLAG, 1.0);
     // λmax: its Gauss–Newton weight (E4 has none: its climb takes line searches)
-    if (u.gx == 3u) {
+    if (mode == MODE_LMAX) {
         var m: array<f32, 45>;
         for (var k = 1u; k < N_MOM; k++) { m[k] = st[k] / n; }
         let Q = copula_lmax_q(&m, u.ridge);

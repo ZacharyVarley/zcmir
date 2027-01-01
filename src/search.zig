@@ -19,6 +19,7 @@ const smi_mod = @import("smi.zig");
 const pose_mod = @import("pose.zig");
 const pair_mod = @import("pair.zig");
 const climb_mod = @import("climb.zig");
+const gclimb = @import("gclimb.zig");
 const engine = @import("engine.zig");
 
 const Gpu = gpu_mod.Gpu;
@@ -196,6 +197,10 @@ pub const SweepOpts = struct {
     n_peak: u32 = 4,
     batch: u32 = 64,
     min_overlap: f64 = 0.05,
+    /// set while the sweep runs: stop between batches (error.Canceled)
+    cancel: ?*const bool = null,
+    /// told how many candidates are done after every batch
+    events: ?*@import("events.zig").Sink = null,
 };
 
 pub const SweepOut = struct {
@@ -409,6 +414,12 @@ pub const Sweep = struct {
         g.ensure(&self.ns, @max(nn_max * 4 * B_max, @min(budget, nn_max * 4 * o.batch)));
         g.ensure(&self.peaks, @as(u64, nc) * o.n_peak * 8);
         const min_n: u32 = @intFromFloat(@max(@as(f64, smi_mod.MIN_N), lie.jsRound(o.min_overlap * (fw * fh) / (cell * cell))));
+        // one kernel per score family (each compiles only its own)
+        const combine: []const u8 = switch (o.mode) {
+            2 => "combine_sweep_e4",
+            3 => "combine_sweep_lmax",
+            else => "combine_sweep",
+        };
         var k0: u32 = 0;
         while (k0 < nc) {
             const c_first = cands[perm[k0]];
@@ -452,8 +463,12 @@ pub const Sweep = struct {
                 bf.run(g, self.spec_a, false, b * n_cplx);
                 self.run1("cmul_sweep", gnn, b * plan.n_out, ub, &.{ self.spec_a.at(1), self.spec_b.at(2), self.smi.pairs[plan.id].at(3), self.work.at(4) });
                 bf.run(g, self.work, true, b * plan.n_out);
-                self.run1("combine_sweep", gnn, b, ub, &.{ self.work.at(1), self.poses.at(3), self.ns.at(4) });
+                self.run1(combine, gnn, b, ub, &.{ self.work.at(1), self.poses.at(3), self.ns.at(4) });
                 self.run("peaks_sweep", b, 1, 1, ub, &.{ self.ns.at(1), self.peaks.at(4) });
+                // a batch fills its work buffers: a portion of its own (gpu.zig PORTION)
+                g.breathe(2);
+                if (o.cancel) |stop| if (stop.*) return error.Canceled;
+                if (o.events) |ev| ev.emit(.{ .kind = "progress", .done = c0 + b, .total = nc });
             }
             k0 = k1;
         }
@@ -659,7 +674,20 @@ fn trail(e: *Engine, label: []const u8, H: Mat3) !void {
     e.events.pose(H, cps);
 }
 
-/// The app's runSweep: sweep → NMS → batched Gauss–Newton screen → full climbs of the finalists.
+/// Where Refine takes pose H, without touching the engine's pose or reporting its steps.
+fn refined(e: *Engine, H: Mat3) !Mat3 {
+    const was = e.H;
+    e.H = H;
+    e.events.muted = true;
+    defer {
+        e.events.muted = false;
+        e.H = was;
+    }
+    return (try gclimb.run(e)).H;
+}
+
+/// The app's runSweep: sweep → NMS → batched Gauss–Newton screen → full climbs of the finalists →
+/// Refine of the winner.
 fn runSweep(e: *Engine) !Result {
     const gpa = e.gpa;
     const s = &e.set;
@@ -714,7 +742,11 @@ fn runSweep(e: *Engine) !Result {
     };
     var res = blk: {
         defer sw.release();
-        break :blk try sw.sweep(.{ .H0 = H0, .grid_v = &gridv, .grid = grid, .mode = mode, .n_peak = 4, .min_overlap = min_ov });
+        break :blk sw.sweep(.{ .H0 = H0, .grid_v = &gridv, .grid = grid, .mode = mode, .n_peak = 4, .min_overlap = min_ov, .cancel = &e.cancel, .events = &e.events }) catch |err| {
+            if (err != error.Canceled) return err;
+            e.events.log("search stopped", .{});
+            return .{ .H = Hcur, .score = s_cur, .prev = s_cur };
+        };
     };
     defer res.deinit(gpa);
     // the landscape view is θ × σ: each cell's best over shear and stretch
@@ -781,6 +813,18 @@ fn runSweep(e: *Engine) !Result {
     for (finals, 0..) |f, i| if (f.score > finals[bi].score) {
         bi = i;
     };
+    // The winner ends where Refine ends: its shift hops reach a peak that the batched climb, without
+    // them, can stall a few pixels short of.
+    if (!e.cancel) {
+        const Hr = try refined(e, finals[bi].H);
+        var sr: [1]f64 = undefined;
+        try e.pr.scorePoses(&.{Hr}, null, &sr);
+        if (climb_mod.beats(sr[0], finals[bi].score)) {
+            e.events.log("search  refined peak #{d}  nS {d:.1} → {d:.1}", .{ fin_idx.items[bi] + 1, finals[bi].score, sr[0] });
+            finals[bi].H = Hr;
+            finals[bi].score = sr[0];
+        }
+    }
     const best = finals[bi];
     const rs = simOf(best.H, H0, c_mov);
     {
@@ -1053,6 +1097,7 @@ fn runCloud(e: *Engine) !Result {
             try trail(e, std.fmt.bufPrint(&lb, "climb {d}", .{it + 1}) catch "climb", best_h);
         }
         try emitSwarm(e, members);
+        e.events.emit(.{ .kind = "progress", .done = it + 1, .total = n_step });
         e.events.log("climb {d}/{d}  nS {d:.1}  live {d}", .{ it + 1, n_step, best_s, n_live });
     }
     setBest(e, best_h, best_cps[0..npar], use_ffd);

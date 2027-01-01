@@ -10,3 +10,5 @@ pub const ffd = @embedFile("ffd.wgsl");
 pub const climb = @embedFile("climb.wgsl");
 /// SIM(2) sweep (+ the copula scores its combine calls).
 pub const sweep = @embedFile("sweep.wgsl") ++ "\n" ++ @embedFile("copula.wgsl");
+/// Images as the page draws them: windows averaged to the screen's resolution.
+pub const overlay = @embedFile("overlay.wgsl");

@@ -57,6 +57,12 @@ jobs:
       - name: Wasm
         run: $ZIG build wasm -Dwgpu=$WGPU
 
+      - name: Every kernel fits WebGPU's default limits (what a phone may offer)
+        run: python tests/check_limits.py
+
+      - name: TIFF reader
+        run: node tests/test_tiff.mjs
+
       - name: App JS parses
         run: |
           # as modules (node --check on a .js file outside a "type": "module" package parses it as a script)
@@ -133,9 +139,12 @@ jobs:
       - name: Registration end to end (synthetic pair with a known homography)
         run: |
           # a copy outside the checkout, so the test imports the installed wheel
-          cp tests/test_api.py tests/test_app.py "$RUNNER_TEMP/"
+          cp tests/test_api.py tests/test_app.py tests/test_synthetic.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/venv/bin/python" test_api.py
+
+      - name: Hard synthetic pairs (obstacles behind noise masks in both images)
+        run: cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv/bin/python" test_synthetic.py
 
       - name: App launcher
         run: cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv/bin/python" test_app.py
@@ -154,3 +163,6 @@ jobs:
 
       - name: Web app in headless Chrome (WebGPU)
         run: node tests/test_web.mjs --dir dist/web
+
+      - name: The same on WebGPU's default limits
+        run: node tests/test_web.mjs --dir dist/web --default-limits --part register,phone

@@ -11,6 +11,9 @@ pub const Detector = enum { pos_gift, gls_mift };
 pub const MatchMethod = enum { lofsc, prosac, magsac };
 pub const SearchMode = enum { sweep, cloud };
 
+/// work_size that reduces nothing
+pub const FULL_SIZE = 65536;
+
 pub const Settings = struct {
     // ── score ──
     metric: Metric = .smi,
@@ -47,6 +50,12 @@ pub const Settings = struct {
     g_decay: f64 = 0.5,
     g_steps: u32 = 7,
     g_iters: u32 = 100,
+    // ── working size ──
+    /// The longest side, in pixels, that Detect and Match work at; a larger image is reduced to it
+    /// first (everything else, Refine above all, uses the images as they are, and keypoints and poses
+    /// are in their pixels). 0: automatic, from 1024 or less and finer, to 2048, only while too few
+    /// keypoints agree (engine.zig match); FULL_SIZE: never reduced.
+    work_size: u32 = 0,
     // ── preprocessing ──
     clahe: bool = true,
     clahe_grid: u32 = 4,

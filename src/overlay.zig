@@ -21,6 +21,8 @@ const Bind = gpu_mod.Bind;
 const Mat3 = lie.Mat3;
 const Engine = engine.Engine;
 
+const view32 = "alias Texel = f32;\n" ++ shaders.overlay;
+const view16 = "enable f16;\nalias Texel = f16;\n" ++ shaders.overlay;
 const ffd32 = "alias Texel = f32;\n" ++ shaders.ffd;
 const ffd16 = "enable f16;\nalias Texel = f16;\n" ++ shaders.ffd;
 
@@ -40,6 +42,7 @@ pub const State = struct {
     m: Buf = .{},
     f: Buf = .{},
     read: Buf = .{},
+    rgba: Buf = .{},
     a32: Buf = .{},
     b32: Buf = .{},
     // NCC
@@ -51,7 +54,7 @@ pub const State = struct {
     tile_ns: Buf = .{},
 
     pub fn deinit(self: *State, g: *Gpu) void {
-        for ([_]*Buf{ &self.m, &self.f, &self.read, &self.a32, &self.b32, &self.part, &self.spec_a, &self.spec_b, &self.tile_ns }) |b| g.release(b);
+        for ([_]*Buf{ &self.m, &self.f, &self.read, &self.rgba, &self.a32, &self.b32, &self.part, &self.spec_a, &self.spec_b, &self.tile_ns }) |b| g.release(b);
         var it = self.ffts.valueIterator();
         while (it.next()) |f| f.deinit(g);
         self.ffts.deinit(g.gpa);
@@ -163,6 +166,52 @@ pub fn overlay(e: *Engine, H: Mat3, inverse: bool, moving_out: []f32, fixed_out:
     for (moving_out[0..n]) |*v| v.* = std.math.clamp(v.*, 0, 1);
     for (fixed_out[0..n]) |*v| v.* = std.math.clamp(v.*, 0, 1);
     return c;
+}
+
+/// A window of an image for display: w × h blocks of k × k image pixels from (x0, y0).
+pub const Window = extern struct { x0: u32 = 0, y0: u32 = 0, w: u32, h: u32, k: u32 = 1 };
+
+/// Record the window of `img` (iw × ih texels) as opaque gray RGBA words into st.rgba from word `at`.
+fn view(e: *Engine, img: Buf, iw: u32, ih: u32, win: Window, at: u32) void {
+    const U = extern struct { src_w: u32, src_h: u32, x0: u32, y0: u32, w: u32, h: u32, k: u32, at: u32 };
+    const half = e.gls.half;
+    const pipe = e.g.pipeline(if (half) "ov16/view" else "ov32/view", if (half) view16 else view32, "view") catch gpu_mod.NO_PIPE;
+    const u: U = .{ .src_w = iw, .src_h = ih, .x0 = win.x0, .y0 = win.y0, .w = win.w, .h = win.h, .k = @max(1, win.k), .at = at };
+    e.g.dispatch(pipe, (win.w + 7) / 8, (win.h + 7) / 8, 1, &.{ e.g.uniform(0, std.mem.asBytes(&u)), img.at(1), e.ov.rgba.at(2) });
+}
+
+/// Record a reduced copy (w × h texels, each side at most the image's) of `img` (iw × ih) into `dst`.
+pub fn shrink(e: *Engine, img: Buf, iw: u32, ih: u32, dst: Buf, w: u32, h: u32) void {
+    const half = e.gls.half;
+    const pipe = e.g.pipeline(if (half) "ov16/shrink" else "ov32/shrink", if (half) view16 else view32, "shrink") catch gpu_mod.NO_PIPE;
+    const u = [8]u32{ iw, ih, 0, 0, w, h, 1, 0 };
+    e.g.dispatch(pipe, (w + 7) / 8, (h + 7) / 8, 1, &.{ e.g.uniform(0, std.mem.asBytes(&u)), img.at(1), dst.at(3) });
+}
+
+/// The overlay at H as the page shows it: a window of the union canvas, averaged over k × k blocks
+/// on the device, as opaque gray RGBA words: the moving image (w·h), then the fixed (w·h).
+pub fn overlayView(e: *Engine, H: Mat3, inverse: bool, win: Window, out: []u32) !void {
+    try e.needImages();
+    const n: usize = @as(usize, win.w) * win.h;
+    if (n == 0 or out.len < 2 * n) return error.BufferTooSmall;
+    const c = assemble(e, H, inverse);
+    const st = &e.ov;
+    e.g.ensure(&st.rgba, n * 2 * 4);
+    view(e, st.m, c.ow, c.oh, win, 0);
+    view(e, st.f, c.ow, c.oh, win, @intCast(n));
+    e.g.read(st.rgba, 0, std.mem.sliceAsBytes(out[0 .. 2 * n]));
+    try e.g.wait();
+}
+
+/// A window of a side's preprocessed image, as overlayView returns it (w·h words).
+pub fn workView(e: *Engine, side: usize, win: Window, out: []u32) !void {
+    const n: usize = @as(usize, win.w) * win.h;
+    if (n == 0 or out.len < n) return error.BufferTooSmall;
+    const sd = e.sides[side];
+    e.g.ensure(&e.ov.rgba, n * 4);
+    view(e, sd.work, sd.w, sd.h, win, 0);
+    e.g.read(e.ov.rgba, 0, std.mem.sliceAsBytes(out[0..n]));
+    try e.g.wait();
 }
 
 /// The assembled pair as f32 buffers (engine.js asF32).

@@ -393,7 +393,7 @@ pub const Smi = struct {
             self.run1("whiten", n256, 1, &.{ self.un(ub), self.linv.at(2), out.feat.at(4) });
         }
         // autocorrelation (for the correlation area) and the weight-1 stack
-        self.run("feat_acf", 289, 1, 1, &.{ self.un(ub), out.feat.at(1), self.part.at(4) });
+        self.run("feat_acf", 145, 1, 1, &.{ self.un(ub), out.feat.at(1), self.part.at(4) });
         self.run("acf_norm", (289 * 4 + 255) / 256, 1, 1, &.{ self.part.at(1), out.acf.at(4) });
         self.run1("fill", n256, 1, &.{ self.un(.{ .w = w, .h = h, .scale = 1 }), self.wgt.at(4) });
         self.run1("stack_planes", n256, 1, &.{ self.un(ub), out.feat.at(1), self.wgt.at(2), out.stack.at(4) });
@@ -510,12 +510,18 @@ pub const Smi = struct {
                 .mean = if (lp) |l| @floatCast(l.dlam) else 0, .stdv = if (lp) |l| @floatCast(l.dth) else 1,
             }), self.work.at(1), pairs.at(3), self.corr.at(4) });
         }
-        self.run1("combine_p", ncell, 1, &.{
+        const binds = [_]Bind{
             self.un(.{ .w = nx, .h = ny, .n = nx, .gy = ny, .min_n = min_n, .gx = opt.mode(), .ridge = RIDGE, .theme = @intFromBool(opt.calib()), .plane = 0, .scale = @floatCast(area_scale), .n_keys = plan.nf }),
             self.corr.at(1),
             self.pair_prm.at(3),
             dst.at(4),
-        });
+        };
+        // one kernel per score family (each compiles only its own)
+        switch (opt.mode()) {
+            2 => self.run1("combine_p_e4", ncell, 1, &binds),
+            3 => self.run1("combine_p_lmax", ncell, 1, &binds),
+            else => self.run1("combine_p", ncell, 1, &binds),
+        }
     }
 
     fn ensureCorr(self: *Smi, nx: u32, ny: u32, plan: *const CorrPlan) void {

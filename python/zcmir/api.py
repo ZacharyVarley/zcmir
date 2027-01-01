@@ -7,8 +7,9 @@
     s = zcmir.register_stack(moving_slices, fixed_slices)
 
 Every function takes the engine's settings as keyword arguments (``zcmir.settings()`` lists them)
-and starts from the defaults, so one call never changes another. Images are numpy arrays (uint8
-gray / RGB / RGBA, uint16 gray, float gray in [0, 1]) or paths (read with Pillow).
+and starts from the defaults, so one call never changes another. Images are numpy arrays, gray or
+RGB(A), or paths (read with Pillow). uint8 and float in [0, 1] are taken as they are; any other type
+or range is stretched from its smallest to its largest value, as the app shows a 16-bit TIFF.
 
 The engine (a WebGPU device, its buffers and pipelines) is made on first use and kept; images are
 uploaded again only when they change. Calls are serialized (the engine is one device). For
@@ -18,6 +19,7 @@ import difflib
 import json
 import math
 import threading
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -80,6 +82,10 @@ def _resolve(model="homography", spline=False, detector="pos_gift", **kw):
         if k not in s:
             near = difflib.get_close_matches(k, s, n=3)
             raise TypeError(f"unknown setting {k!r}" + (f"; did you mean {', '.join(near)}?" if near else " (zcmir.settings() lists them)"))
+        if k == "work_size" and isinstance(v, str):
+            if v not in ("auto", "full"):
+                raise ValueError(f'work_size: "auto", "full" or the longest side in pixels, not {v!r}')
+            v = 0 if v == "auto" else 65536
         s[k] = v
     return s, lattice
 
@@ -105,8 +111,8 @@ def _imread(x):
     if isinstance(x, (str, Path)):
         from PIL import Image
         im = Image.open(x)
-        if im.mode in ("I;16", "I;16B", "I;16L", "I"):
-            return np.asarray(im).astype(np.uint16)
+        if im.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
+            return np.asarray(im)  # (converting these to 8 bits would clip them)
         return np.asarray(im.convert("RGBA") if im.mode not in ("L", "RGB", "RGBA") else im)
     a = np.asarray(x)
     if a.ndim not in (2, 3):
@@ -217,13 +223,14 @@ class Registration:
     method: str = "keypoints"              # "keypoints", "refine" (from a given pose), "carry" (stacks)
     keypoints: tuple | None = None         # (moving, fixed) counts, when detected
     inliers: int | None = None
+    weak: bool = False                     # too few keypoints agree on it: the pose may be wrong
     iterations: int = 0
     redetected: bool = False
     _field: np.ndarray | None = field(default=None, repr=False)
 
     def __repr__(self):
         sp = f", spline {self.lattice}×{self.lattice}" if self.spline is not None else ""
-        kp = f", {self.inliers} inliers" if self.inliers is not None else ""
+        kp = (f", {self.inliers} inliers" if self.inliers is not None else "") + (", weak: it may be wrong" if self.weak else "")
         return f"Registration({self.model}{sp}, score {self.score:.4g}, {self.method}{kp})"
 
     def map_points(self, points):
@@ -282,7 +289,7 @@ class Registration:
             "H": self.H.tolist(), "score": self.score, "model": self.model, "method": self.method,
             "moving_shape": list(self.moving_shape[:2]), "fixed_shape": list(self.fixed_shape[:2]),
             "spline": None if self.spline is None else {"lattice": self.lattice, "coefficients": self.spline.tolist()},
-            "inliers": self.inliers, "redetected": self.redetected,
+            "inliers": self.inliers, "weak": self.weak, "redetected": self.redetected,
         }
 
 
@@ -295,16 +302,28 @@ def register(moving, fixed, *, model="homography", spline=False, detector="pos_g
 
     init: a starting pose (3×3, moving → fixed, 1-based) — skips the keypoints and only refines.
     spline: False, True (4×4 control points) or the lattice size; spline_stiffness (default 0.15)
-    is the bending penalty as a wavelength in fractions of the lattice's size (0: none). Other
+    is the bending penalty as a wavelength in fractions of the lattice's size (0: none).
+    work_size: the longest side, in pixels, that the keypoint steps work at; larger images are reduced
+    to it first. "auto" starts at 1024 or less (an image much larger than the other comes down towards
+    it) and goes finer, to 2048, only while too few keypoints agree; "full" never reduces. The
+    refinement always uses the full images. Other
     keywords are settings (zcmir.settings()), e.g. metric="smi", pg_max_points=5000, clahe=False.
+
+    When too few keypoints agree on a pose to trust it, the result's ``weak`` is True and a
+    RuntimeWarning says so; zcmir.search() looks for the pose without keypoints.
     """
     with _LOCK:
         reg, s, lattice, m, f = _prepare(moving, fixed, preprocess, dict(model=model, spline=spline, detector=detector, **settings))
         kps = inl = None
+        weak = False
         if init is None:
             d = reg.detect()
             mt = reg.match()
             kps, inl = (d.n_moving, d.n_fixed), mt.inliers
+            agree, of, weak = reg.consensus()
+            if weak:
+                warnings.warn(f"only {agree} of {of} keypoints agree on this pose: it may be wrong. Check it, or use "
+                              "zcmir.search(), which needs no keypoints", RuntimeWarning, stacklevel=2)
         else:
             reg.pose = np.asarray(init, np.float64).reshape(3, 3)
         c = reg.climb()
@@ -321,7 +340,7 @@ def register(moving, fixed, *, model="homography", spline=False, detector="pos_g
         return Registration(
             H=H, score=reg.score(H).mean, model=model, moving_shape=m.shape, fixed_shape=f.shape,
             spline=cps, lattice=lattice, method="keypoints" if init is None else "refine",
-            keypoints=kps, inliers=inl, iterations=iters, _field=fld,
+            keypoints=kps, inliers=inl, weak=weak, iterations=iters, _field=fld,
         )
 
 

@@ -13,20 +13,20 @@ pip install zcmir
 python -m zcmir
 ```
 
-This serves the app on <http://127.0.0.1:4180/> and opens it in your browser. Everything runs on your GPU inside the page, so your images never leave your machine. You need Chrome or Edge 137+ (WebGPU and JavaScript Promise Integration). `--port` picks another port (a free one is used if 4180 is taken), and `--no-browser` only prints the URL. pip also installs a `zcmir` command that does the same; like any package's command, it exists only inside the environment you installed into.
+This serves the app on <http://127.0.0.1:4180/> and opens it in your browser. Everything runs on your GPU inside the page, so your images never leave your machine. You need Chrome or Edge 137+ (WebGPU and JavaScript Promise Integration), on a computer or an Android phone. `--port` picks another port (a free one is used if 4180 is taken), and `--no-browser` only prints the URL. pip also installs a `zcmir` command that does the same; like any package's command, it exists only inside the environment you installed into.
 
 To install from a clone instead, run `pip install .` in it. The first build downloads Zig and wgpu-native into `.deps/` and compiles for your machine, which takes a minute or two.
 
-Open a moving and a fixed image (or drop both on the window), or pick one of the **Examples**, then press **Auto**. Each step also has its own card, settings and play button:
+Open a moving and a fixed image (or drop or paste them), or pick one of the **Examples**, then press **Auto**. Images can be TIFF (8 to 32-bit, integer or float; a multi-page file opens as a stack), PNG, JPEG or anything else the browser reads. Each step also has its own card, settings and play button:
 
 | Step | What it does |
 |---|---|
-| **Detect** | POS-GIFT keypoints [[7]](#references), modified (see [below](#pos-gift-in-zcmir)), or GLS-MIFT as a faster alternative |
+| **Detect** | at a working size (1024 pixels or less at first, finer only if too few keypoints agree, or your choice; Refine uses the full images): POS-GIFT keypoints [[7]](#references), modified (see [below](#pos-gift-in-zcmir)), or GLS-MIFT as a faster alternative |
 | **Match** | nearest descriptors, a robust fit of your choice (FSC / PROSAC / MAGSAC++) at your inlier distance, optional POS-guided re-matching; every fit is held to pose limits (no folding, mirroring, or extreme scale, stretch or perspective) |
 | **Refine** | Gauss–Newton ascent of the similarity over an affine or homography, optionally with a cubic B-spline under a thin-plate bending penalty, entirely on the GPU |
-| **Brute force** | optional: a sweep over rotation (the full circle, ± a half-range, or a from–to range) × scale × translation, optionally × shear × stretch, or a cloud of seeds around the pose |
+| **Brute force** | optional: a sweep over rotation (the full circle, ± a half-range, or a from–to range) × scale × translation, optionally × shear × stretch, its winner refined; or a cloud of seeds around the pose |
 
-The **Maps** tab shows the similarity at every translation, and at every rotation × scale, around the current pose. **Stack** mode registers serial sections or a time series slice by slice. It carries each pose to the next slice, retries keypoints when the score drops, and flags slices that break from their neighbours' trend. A registered pair exports its transform and a displacement field (NRRD plus an ITK `.tfm`); a stack exports as a TIFF stack or PNG files.
+The **Result** panel says what the pose does (scale, rotation, shift), how far to trust it, and exports it. The overlay compares the two images by fading, a swipe, green / magenta or a checkerboard (press `V` for the next). The **Maps** tab shows the similarity at every translation, and at every rotation × scale, around the current pose. **Stack** mode registers serial sections or a time series slice by slice. It carries each pose to the next slice, retries keypoints when the score drops, and flags slices that break from their neighbours' trend. A registered pair exports the registered image (PNG or TIFF), its transform (JSON) and a displacement field (NRRD plus an ITK `.tfm`); a stack exports as a TIFF stack or PNG files.
 
 ## How the similarity is computed
 
@@ -68,7 +68,7 @@ s = zcmir.register_stack(moving_slices, fixed_slices)
 s.save_tiff("registered.tif", moving_slices)
 ```
 
-Images are numpy arrays, or file paths if Pillow is installed (`pip install zcmir[images]`). `zcmir.settings()` lists every option, and every function accepts them as keywords.
+Images are numpy arrays of any type, or file paths if Pillow is installed (`pip install zcmir[images]`). Anything other than `uint8` or float in [0, 1] is stretched from its smallest to its largest value first. `zcmir.settings()` lists every option, and every function accepts them as keywords. When too few keypoints agree on a pose to trust it, `r.weak` is true and a warning says so; `zcmir.search(moving, fixed)` looks for the pose without keypoints.
 
 ### Tutorials
 

@@ -138,6 +138,10 @@ pub const Device = struct {
     since_buf: [2048]u8 = undefined,
     since_len: usize = 0,
     lost: bool = false,
+    /// Buffers the device could not make (out of memory, or over a limit). wgpu-native aborts the
+    /// process when submitted work names one, so work that would is dropped and the next wait fails.
+    no_bufs: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    dropped: bool = false,
 
     /// profiling (setProfile): every dispatch in its own pass with timestamps
     has_ts: bool = false,
@@ -393,13 +397,31 @@ pub const Device = struct {
             .storage => c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopySrc | c.WGPUBufferUsage_CopyDst | c.WGPUBufferUsage_Indirect,
             .uniform => c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst,
         };
+        const errors = self.err_count;
         const b = self.p.DeviceCreateBuffer.?(self.device, &d);
-        if (self.free_ids.pop()) |id| {
+        const id: u32 = if (self.free_ids.pop()) |id| blk: {
             self.buffers.items[id] = b;
-            return id;
-        }
-        self.buffers.append(self.gpa, b) catch return 0;
-        return @intCast(self.buffers.items.len - 1);
+            break :blk id;
+        } else blk: {
+            self.buffers.append(self.gpa, b) catch return 0;
+            break :blk @intCast(self.buffers.items.len - 1);
+        };
+        if (self.err_count != errors) self.no_bufs.put(self.gpa, id, {}) catch {};
+        return id;
+    }
+
+    /// Whether the device failed to make this buffer.
+    pub fn broken(self: *const Device, id: u32) bool {
+        return self.no_bufs.count() > 0 and self.no_bufs.contains(id);
+    }
+
+    /// Whether work on these buffers must be dropped (one of them does not exist).
+    fn drop(self: *Device, ids: []const u32) bool {
+        for (ids) |id| if (self.broken(id)) {
+            self.dropped = true;
+            return true;
+        };
+        return false;
     }
 
     pub fn destroyBuffer(self: *Device, id: u32) void {
@@ -411,10 +433,12 @@ pub const Device = struct {
         self.p.BufferDestroy.?(b);
         self.p.BufferRelease.?(b);
         self.buffers.items[id] = null;
+        _ = self.no_bufs.remove(id);
         self.free_ids.append(self.gpa, id) catch {};
     }
 
     pub fn writeBuffer(self: *Device, id: u32, offset: u64, data: []const u8) void {
+        if (self.drop(&.{id})) return;
         self.p.QueueWriteBuffer.?(self.queue, self.buffers.items[id], offset, data.ptr, data.len);
     }
 
@@ -544,6 +568,7 @@ pub const Device = struct {
     const Launch = union(enum) { direct: [3]u32, indirect: struct { buf: u32, offset: u64 } };
 
     fn launch(self: *Device, pipe: u32, how: Launch, binds: []const api.Bind) void {
+        for (binds) |b| if (self.drop(&.{b.buf})) return;
         const pp = self.pipes.items[pipe];
         const timed = self.prof_on and self.prof_pipes.items.len < PROF_QUERIES / 2;
         if (timed) {
@@ -583,17 +608,20 @@ pub const Device = struct {
     }
 
     pub fn clearBuffer(self: *Device, id: u32, offset: u64, size: u64) void {
+        if (self.drop(&.{id})) return;
         self.endPass();
         self.p.CommandEncoderClearBuffer.?(self.enc(), self.buffers.items[id], offset, size);
     }
 
     pub fn copyBuffer(self: *Device, src: u32, soff: u64, dst: u32, doff: u64, size: u64) void {
+        if (self.drop(&.{ src, dst })) return;
         self.endPass();
         self.p.CommandEncoderCopyBufferToBuffer.?(self.enc(), self.buffers.items[src], soff, self.buffers.items[dst], doff, size);
     }
 
     /// Queue a copy of src[off..off+size] into host memory at `dst`; it lands during `wait`.
     pub fn readBuffer(self: *Device, src: u32, off: u64, size: u64, dst: [*]u8) void {
+        if (self.drop(&.{src})) return;
         self.endPass();
         var d = std.mem.zeroes(c.WGPUBufferDescriptor);
         d.size = (size + 3) & ~@as(u64, 3);
@@ -633,6 +661,9 @@ pub const Device = struct {
         r.state = if (status == c.WGPUMapAsyncStatus_Success) .done else .failed;
     }
 
+    /// (the browser's: natively nothing else waits for this thread)
+    pub fn breathe(_: *Device, _: u32) void {}
+
     /// Block until every submitted read has been copied to its destination.
     pub fn wait(self: *Device) !void {
         self.submit();
@@ -659,6 +690,10 @@ pub const Device = struct {
         self.pending.clearRetainingCapacity();
         if (self.prof_batches.items.len > 0) self.foldProfile();
         if (self.lost) return error.DeviceLost;
+        if (self.dropped) {
+            self.dropped = false;
+            return error.OutOfMemory;
+        }
         if (failed) return error.ReadFailed;
     }
 };

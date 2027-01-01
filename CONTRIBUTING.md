@@ -31,14 +31,16 @@ src/posgift.zig     POS-GIFT (phase congruency, GIFT descriptors, rotation searc
 src/match.zig       PROSAC / MAGSAC++ robust fits; poseCheck, the sanity check every fitted pose passes
 src/search.zig      brute force: the sweep (rotation × scale [× shear × stretch], each candidate's
                     FFTs sized to its footprint) and the seed cloud
-src/overlay.zig     overlay images, NCC map, tile heat
+src/overlay.zig     overlay images (for the page: averaged to the screen's resolution on the GPU), NCC map, tile heat
 src/export.zig      warp export: NRRD displacement field, ITK .tfm, stored ZIP
 src/settings.zig    every option with the app's defaults (JSON in, JSON out)
 src/engine.zig      the engine both front ends call; src/exports.zig is its C ABI
 python/zcmir/       api.py (the functions), __init__.py (Registrar), tiff.py, app.py (the `zcmir` command),
                     examples.py (the app's example pairs as arrays)
-web/app/            the app; js/stackio.js (TIFF / ZIP export), presets/ (examples)
-tests/              test_api.py, test_app.py, test_web.mjs
+web/app/            the app; js/tiffread.js and js/imageio.js (opening files), js/layers.js (drawing the
+                    overlay), js/stackio.js (TIFF / ZIP export), presets/ (examples)
+tests/              test_api.py, test_synthetic.py, test_app.py, test_web.mjs (with chrome.mjs),
+                    test_tiff.mjs, check_shaders.py, check_limits.py
 examples/           the tutorials (jupytext percent scripts)
 scripts/            fetch_deps.py, build_wheels.py, build_web.mjs, serve.mjs, make_presets.py,
                     run_tutorials.py
@@ -72,23 +74,29 @@ From a checkout, `node scripts/serve.mjs` serves `web/app` with the freshly buil
 ## Test
 
 ```bash
+python tests/check_limits.py                  # every shader kernel fits WebGPU's default limits (no GPU needed)
 python tests/check_shaders.py                 # every shader kernel builds on this GPU (the compiler's message if not)
 python tests/test_api.py                      # Python API on the GPU: synthetic pair and stack with known poses
 python tests/test_api.py moving.png fixed.png # … on a pair of yours
+python tests/test_synthetic.py                # hard pairs with known poses: obstacles in both images
+python tests/test_synthetic.py --hidden 0,0.2,0.4,0.6   # … how registration holds up as they grow
+node tests/test_tiff.mjs                      # the TIFF reader (no GPU, no browser)
 python tests/test_app.py                      # the `zcmir` launcher serves every file of the app
 node tests/test_web.mjs                       # the app in headless Chrome (WebGPU); --dir dist/web for a built site
+node tests/test_web.mjs --default-limits      # … on a device with WebGPU's default limits, like many phones
 python scripts/run_tutorials.py out/          # examples/*.py executed as notebooks → out/*.ipynb, out/*.html
 ```
 
 - **`test_api`** registers a synthetic cross-modal pair with both detectors and with a spline. The pair is a texture and a copy warped by a known homography, with inverted, nonlinear contrast and noise. It checks the poses against the truth, then exercises the maps, brute force, warping, the warp export, and a stack with drifting known poses.
-- **`test_web`** registers the Landsat example against its ground truth and a two-slice IN718 stack, then checks the export.
+- **`test_synthetic`** blends one scene, A, with an unrelated image B through an organic mask (thresholded Perlin noise), and a remapped, warped A′ with another image C through a second mask. The pose between A and A′ is known, and the mask threshold (`--hidden`) sets the difficulty. It reports which pairs register and, for a miss, whether the score or the search is to blame.
+- **`test_web`** registers the Landsat example against its ground truth and a two-slice IN718 stack, checks the exports, and works the interface on a desktop and on a phone's screen. `--part` picks parts; `test_api` takes one too. Parts are independent, so they can run side by side.
 - **The tutorials** (`examples/`, jupytext percent scripts, outputs never committed) end with checks against the known pose and against the engine, so they fail like tests. They use the inspection calls `Registrar.features`, `moments`, `pos_gift_maps`, `pos_gift_descriptors` and `pos_gift_structure`, and `zcmir.examples.load`.
 
 Changes to the registration should keep these passing. Report accuracy against ground truth, not only against a previous run.
 
 **CI** (`.github/workflows/ci.yml`) runs on every push:
-- on Linux: the library, the wasm, the site and wheels, and the launcher;
-- on an Apple M1 runner (a real GPU through Metal): `check_shaders`, `test_api` and the tutorials on the installed wheel (the executed notebooks are the `tutorials` artifact), and `test_web` on the built site.
+- on Linux: the library, the wasm, the site and wheels, the launcher, `check_limits` and `test_tiff`;
+- on an Apple M1 runner (a real GPU through Metal): `check_shaders`, `test_api`, `test_synthetic` and the tutorials on the installed wheel (the executed notebooks are the `tutorials` artifact), and `test_web` on the built site, with the GPU's own limits and with the defaults.
 
 ## Conventions
 
@@ -98,12 +106,17 @@ Changes to the registration should keep these passing. Report accuracy against g
 - **Settings.** Every option lives in `src/settings.zig` with the app's default. A new option goes there first; both front ends pick it up by name.
 - **GPU work:**
   - Buffers are allocated once and grown, and features stay on the GPU between calls.
-  - Dispatches are batched into few submits.
-  - Readbacks are few and batched: each costs about 3 ms in a browser.
+  - Dispatches are batched, but submitted in portions of at most 64 (`gpu.zig`, `PORTION`), and a pass over many poses of a large image is split (`pose.zig`, `MAX_PIXEL_POSES`). Systems reset a GPU that one submission keeps busy for a couple of seconds, which a sweep in one piece reaches on an integrated or phone GPU. A long schedule without reads calls `Gpu.breathe` between its parts: in the browser it waits until the GPU has all but the last few, so Stop and the progress bar work, and a slow GPU never has minutes of work queued.
+  - Detect and Match work on reduced copies of large images (`engine.zig`, `work_size`); their keypoints, poses and inlier distances are converted to full pixels where they leave the engine, so nothing outside deals with the working size.
+  - Uniform and staged slots stay valid across submits, so a submit may fall after any dispatch without changing a result; `test_api` runs once with a submit after every one. The exception is a gated session (`beginGate`), which submits only between iterations.
+  - Readbacks are few and batched: each costs about 3 ms in a browser. What a page shows after a step comes in one (`zc.pairData`); what only some views need (descriptor frames, match strengths) is read when they need it.
   - Pipelines compile on first use, in parallel, and only a readback waits for them. The browser adapter remembers which ones a site used and starts compiling them as the page loads; a first visit starts from the shipped `pipelines.json` of the same build. The app shows compiles in the status bar.
   - Refine runs on the GPU (`gclimb.zig`, `climb.wgsl`): every step scores its candidates and the current pose, keeps the best that beats the current score (`climb_select`) and computes the gradient there, all on the device in f32. Eight iterations go into one submission as gated dispatches (`Gpu.beginGate`): a small kernel zeroes their workgroup counts once the climb's done flag is set, so a converged climb costs nothing more. The host reads the state once per batch for the trail, the pose and Stop.
   - Acceptance is relative: a score must beat the best by 1e-7 of it (`pair.beats`), about what the f32 moment sums resolve.
   - No dispatch exceeds 65535 workgroups per dimension.
+  - Every kernel fits WebGPU's default limits: at most 256 invocations, 8 storage buffers and 16 KB of workgroup memory. Phones and older Macs may offer nothing more, and a larger GPU hides a kernel that needs it (`tests/check_limits.py`). Small constants go in a uniform, which has its own limit.
+  - One kernel per score family (`moments_coefs`, `moments_coefs_e4`, `moments_coefs_lmax`, and the same for `combine_p` and `combine_sweep`): a compiler inlines every branch, and one kernel for all three took 3 s to build in Chrome on Windows, against 0.35 s for the default score's alone. Compile time is part of a first visit, so a kernel should not carry code its user does not run.
+  - The page reads back what it shows, not whole images: `zc.overlayView` and `zc.workView` average on the GPU to the screen's resolution and return ready pixels.
 - **Browser calls.** In the browser, calls are serialized through the adapter. Only `cancel()` may run while an operation waits on the GPU.
 - **Profiling.**
   - Browser: `zc.stats()`.

@@ -21,6 +21,8 @@ pub const GRAD_STRIDE = 44;
 /// where a lane's selection buffer keeps the coefficients (smi.wgsl gather_sel: 256 bytes in, a
 /// storage binding offset)
 const SEL_COEF = 64;
+/// tangent_grad's generators: 8 mat3x3f in uniform layout
+const GENS_BYTES = 8 * 48;
 /// sums per lattice cell of smi.wgsl ffd_cells
 pub const FFD_CELL = 332;
 
@@ -55,6 +57,30 @@ fn nPartsTangent(pixels: u64, poses: u64) u32 {
     return @intCast(std.math.clamp(want, 1, @min(cap, 1024)));
 }
 
+/// Most pixels × poses one dispatch of a per-pixel kernel covers; more poses take several, each
+/// submitted on its own (gpu.zig PORTION: no submission should keep a slow GPU busy for long).
+const MAX_PIXEL_POSES: u64 = 192 << 20;
+
+/// The poses [first, first + count) of each dispatch over n poses of `pixels` pixels.
+const Chunks = struct {
+    n: u32,
+    per: u32,
+    first: u32 = 0,
+
+    fn init(pixels: u64, n: u32) Chunks {
+        return .{ .n = n, .per = @intCast(@max(1, MAX_PIXEL_POSES / @max(pixels, 1))) };
+    }
+    fn next(self: *Chunks) ?struct { first: u32, count: u32 } {
+        if (self.first >= self.n) return null;
+        const first = self.first;
+        self.first += @min(self.per, self.n - first);
+        return .{ .first = first, .count = self.first - first };
+    }
+    fn many(self: Chunks) bool {
+        return self.n > self.per;
+    }
+};
+
 /// The B-spline displacement a pass applies: lattice size (0 = none), the frame its lattice
 /// lives in (fixed "target" or moving "source"), and the control points to bind.
 pub const FfdBind = struct {
@@ -81,8 +107,7 @@ pub const Grad = struct {
     hess: ?[64]f64 = null,
 };
 
-/// One direction's work buffers: its poses, partial sums, gradient coefficients and tangent
-/// generators. A symmetric score records the forward and inverse directions in two lanes and
+/// One direction's work buffers: its poses, partial sums and gradient coefficients. A symmetric score records the forward and inverse directions in two lanes and
 /// reads both back with one wait.
 pub const Lane = struct {
     hs: Buf = .{},
@@ -90,7 +115,6 @@ pub const Lane = struct {
     /// the tangent pass's partial sums (read back with the moments')
     tpart: Buf = .{},
     cmb: Buf = .{},
-    gens: Buf = .{},
     /// the GPU's f32 score per pose (moments_coefs); the GPU climb's chosen pose and its
     /// coefficients (gather_sel: the pose at 0, the coefficients from SEL_COEF floats)
     sc: Buf = .{},
@@ -122,15 +146,14 @@ pub const PoseGpu = struct {
 
     pub fn init(smi: *smi_mod.Smi) PoseGpu {
         const g = smi.g;
-        var self: PoseGpu = .{ .smi = smi, .g = g, .lanes = .{ .{}, .{} }, .cps0 = g.storage(FFD_MAX * FFD_MAX * 8) };
-        for (&self.lanes) |*l| l.gens = g.storage(8 * 9 * 4);
+        const self: PoseGpu = .{ .smi = smi, .g = g, .lanes = .{ .{}, .{} }, .cps0 = g.storage(FFD_MAX * FFD_MAX * 8) };
         g.clear(self.cps0);
         return self;
     }
 
     pub fn deinit(self: *PoseGpu) void {
         for (&self.lanes) |*l| {
-            inline for (.{ "hs", "part", "tpart", "cmb", "gens", "sc", "selb", "ffdp", "ffdq" }) |f| self.g.release(&@field(l, f));
+            inline for (.{ "hs", "part", "tpart", "cmb", "sc", "selb", "ffdp", "ffdq" }) |f| self.g.release(&@field(l, f));
             l.raw.deinit(self.g.gpa);
             l.raw2.deinit(self.g.gpa);
         }
@@ -155,7 +178,8 @@ pub const PoseGpu = struct {
     }
 
     /// Edge-weight flag and the weight buffers (slots 12, 13); feature buffers stand in when off.
-    fn weights(cfg: Cfg, a: *const Features, b: *const Features) struct { flag: u32, wa: Buf, wb: Buf } {
+    const Weights = struct { flag: u32, wa: Buf, wb: Buf };
+    fn weights(cfg: Cfg, a: *const Features, b: *const Features) Weights {
         if (cfg.edge) return .{ .flag = 1, .wa = a.mag, .wb = b.mag };
         return .{ .flag = 0, .wa = a.feat, .wb = b.feat };
     }
@@ -198,13 +222,17 @@ pub const PoseGpu = struct {
         self.g.ensure(part, @as(u64, n) * np * mom.N_MOM * 4);
         const W = weights(cfg, a, b);
         const s = self.smi;
-        s.run("overlap_moments", np, 1, n, &.{
-            s.un(.{
-                .w = b.w, .h = b.h, .cw = a.w, .ch = a.h, .n_keys = n, .plane = @intFromBool(cfg.ffd.per_pose), .plane_b = W.flag,
-                .gx = cfg.ffd.gx, .gy = cfg.ffd.gy, .theme = @intFromBool(cfg.ffd.gx >= 2 and cfg.ffd.source),
-            }),
-            a.feat.at(1), b.feat.at(2), hs.at(3), part.at(4), self.cpsBuf(cfg).at(11), W.wa.at(12), W.wb.at(13),
-        });
+        var it: Chunks = .init(@as(u64, b.w) * b.h, n);
+        while (it.next()) |c| {
+            s.run("overlap_moments", np, 1, c.count, &.{
+                s.un(.{
+                    .w = b.w, .h = b.h, .cw = a.w, .ch = a.h, .n = c.first, .n_keys = c.count, .plane = @intFromBool(cfg.ffd.per_pose), .plane_b = W.flag,
+                    .gx = cfg.ffd.gx, .gy = cfg.ffd.gy, .theme = @intFromBool(cfg.ffd.gx >= 2 and cfg.ffd.source),
+                }),
+                a.feat.at(1), b.feat.at(2), hs.at(3), part.at(4), self.cpsBuf(cfg).at(11), W.wa.at(12), W.wb.at(13),
+            });
+            if (it.many()) self.g.portion();
+        }
         return np;
     }
 
@@ -226,41 +254,48 @@ pub const PoseGpu = struct {
         }
         const two = lanes.len == 2;
         const s = self.smi;
-        s.run("moments_coefs", n, @intCast(lanes.len), 1, &.{
+        const z: u32 = @intCast(lanes.len);
+        const binds = [_]Bind{
             s.un(.{
                 .w = 1, .h = 1, .n = np[0], .n_keys = np[1], .cw = n, .ch = if (two) n else 0, .plane = @intFromBool(cfg.exact),
-                .ridge = @floatCast(mom.RIDGE), .gx = familyCode(cfg.family),
+                .ridge = @floatCast(mom.RIDGE),
             }),
             parts[0].at(1), parts[if (two) 1 else 0].at(3), l0.cmb.at(4), l0.sc.at(5), l1.cmb.at(14), l1.sc.at(15),
-        });
-    }
-
-    /// moments_coefs' score family (u.gx): 0 SMI, 2 E4, 3 λmax (copula.wgsl copula_score modes).
-    fn familyCode(f: mom.Family) u32 {
-        return switch (f) {
-            .smi => 0,
-            .e4 => 2,
-            .lmax => 3,
         };
+        // one kernel per score family (each compiles only its own)
+        switch (cfg.family) {
+            .smi => s.run("moments_coefs", n, z, 1, &binds),
+            .e4 => s.run("moments_coefs_e4", n, z, 1, &binds),
+            .lmax => s.run("moments_coefs_lmax", n, z, 1, &binds),
+        }
     }
 
     /// tangent_grad over the n poses in `hs` with coefficients `cmb`, into the lane's tpart;
     /// returns its workgroups per pose.
     fn tangentOn(self: *PoseGpu, lane: usize, d: Dir, hs: Bind, cmb: Bind, n: u32, group: lie.Group, hess: bool) u32 {
         const l = &self.lanes[lane];
-        self.writeGens(lane, group, d.b.w, d.b.h);
         const np = nPartsTangent(@as(u64, d.b.w) * d.b.h, n);
         self.g.ensure(&l.tpart, @as(u64, n) * np * GRAD_STRIDE * 4);
         const W = weights(d.cfg, d.a, d.b);
-        const s = self.smi;
-        s.run("tangent_grad", np, 1, n, &.{
-            s.un(.{
-                .w = d.b.w, .h = d.b.h, .n = n, .cw = d.a.w, .ch = d.a.h, .n_keys = @intCast(lie.nKeys(group)), .plane = @intFromBool(d.cfg.ffd.per_pose), .plane_b = W.flag,
-                .min_n = @intFromBool(hess), .gx = d.cfg.ffd.gx, .gy = d.cfg.ffd.gy, .theme = @intFromBool(d.cfg.ffd.gx >= 2 and d.cfg.ffd.source),
-            }),
-            d.a.feat.at(1), d.b.feat.at(2), hs, l.tpart.at(4), l.gens.at(9), cmb, self.cpsBuf(d.cfg).at(11), W.wa.at(12), W.wb.at(13),
-        });
+        self.tangentPass(d, W, hs, cmb, l.tpart, n, np, group, hess);
         return np;
+    }
+
+    /// tangent_grad over n poses (np workgroups each) into `out`.
+    fn tangentPass(self: *PoseGpu, d: Dir, W: Weights, hs: Bind, cmb: Bind, out: Buf, n: u32, np: u32, group: lie.Group, hess: bool) void {
+        const s = self.smi;
+        var it: Chunks = .init(@as(u64, d.b.w) * d.b.h, n);
+        while (it.next()) |c| {
+            self.g.reserveUniforms(2, GENS_BYTES);
+            s.run("tangent_grad", np, 1, c.count, &.{
+                s.un(.{
+                    .w = d.b.w, .h = d.b.h, .n = c.count, .n_keys = c.first, .cw = d.a.w, .ch = d.a.h, .plane = @intFromBool(d.cfg.ffd.per_pose), .plane_b = W.flag,
+                    .min_n = @intFromBool(hess), .gx = d.cfg.ffd.gx, .gy = d.cfg.ffd.gy, .theme = @intFromBool(d.cfg.ffd.gx >= 2 and d.cfg.ffd.source),
+                }),
+                d.a.feat.at(1), d.b.feat.at(2), hs, out.at(4), self.gens(group, d.b.w, d.b.h), cmb, self.cpsBuf(d.cfg).at(11), W.wa.at(12), W.wb.at(13),
+            });
+            if (it.many()) self.g.portion();
+        }
     }
 
     /// A gradient from a pose's moment sums (host f64 score) and its tangent sums.
@@ -349,13 +384,15 @@ pub const PoseGpu = struct {
         g.writeSlice(l.cmb, 0, f32, pk);
     }
 
-    fn writeGens(self: *PoseGpu, lane: usize, group: lie.Group, wb: u32, hb: u32) void {
-        const gens = lie.generators(group, .{ @floatFromInt(wb), @floatFromInt(hb) });
-        var pk: [72]f32 = @splat(0);
-        for (0..lie.nKeys(group)) |k| for (0..9) |j| {
-            pk[k * 9 + j] = @floatCast(gens[k][j]);
+    /// The group's tangent generators as tangent_grad's uniform (array<mat3x3f, 8>: columns on
+    /// 16-byte strides, zero past the group's tangents).
+    fn gens(self: *PoseGpu, group: lie.Group, wb: u32, hb: u32) Bind {
+        const G = lie.generators(group, .{ @floatFromInt(wb), @floatFromInt(hb) });
+        var pk: [GENS_BYTES / 4]f32 = @splat(0);
+        for (0..lie.nKeys(group)) |k| for (0..3) |col| for (0..3) |row| {
+            pk[k * 12 + col * 4 + row] = @floatCast(G[k][row * 3 + col]);
         };
-        self.g.writeSlice(self.lanes[lane].gens, 0, f32, &pk);
+        return self.g.uniform(16, std.mem.sliceAsBytes(&pk));
     }
 
     /// Score, ∇score over the group's tangent coordinates, and (hess) the Gauss–Newton matrix at
@@ -377,21 +414,12 @@ pub const PoseGpu = struct {
         for (dirs, 0..) |d, k| {
             const n: u32 = @intCast(d.Hs.len);
             if (n == 0) continue;
-            self.writeGens(k, group, d.b.w, d.b.h);
             try self.writeCoefs(k, st[k]);
             const l = &self.lanes[k];
             const np = nPartsTangent(@as(u64, d.b.w) * d.b.h, n);
             nps[k] = np;
             self.g.ensure(&l.part, @as(u64, n) * np * GRAD_STRIDE * 4);
-            const W = weights(d.cfg, d.a, d.b);
-            const s = self.smi;
-            s.run("tangent_grad", np, 1, n, &.{
-                s.un(.{
-                    .w = d.b.w, .h = d.b.h, .n = n, .cw = d.a.w, .ch = d.a.h, .n_keys = nk, .plane = @intFromBool(d.cfg.ffd.per_pose), .plane_b = W.flag,
-                    .min_n = @intFromBool(hess), .gx = d.cfg.ffd.gx, .gy = d.cfg.ffd.gy, .theme = @intFromBool(d.cfg.ffd.gx >= 2 and d.cfg.ffd.source),
-                }),
-                d.a.feat.at(1), d.b.feat.at(2), l.hs.at(3), l.part.at(4), l.gens.at(9), l.cmb.at(10), self.cpsBuf(d.cfg).at(11), W.wa.at(12), W.wb.at(13),
-            });
+            self.tangentPass(d, weights(d.cfg, d.a, d.b), l.hs.at(3), l.cmb.at(10), l.part, n, np, group, hess);
             raws[k] = try self.queueRead(k, l.part, @as(usize, n) * np * GRAD_STRIDE);
             any = true;
         }

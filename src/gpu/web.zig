@@ -24,6 +24,7 @@ const js = struct {
     extern "zcgpu" fn takeError(buf: [*]u8, cap: usize) usize;
     /// suspends until every read requested so far has landed; 0 ok, else a failure code
     extern "zcgpu" fn wait() i32;
+    extern "zcgpu" fn breathe(ahead: u32) void;
 };
 
 pub const Device = struct {
@@ -40,6 +41,11 @@ pub const Device = struct {
 
     pub fn info(self: *Device) []const u8 {
         return self.info_buf[0..self.info_len];
+    }
+
+    /// (native: a buffer the device had no memory for; the browser reports those itself)
+    pub fn broken(_: *const Device, _: u32) bool {
+        return false;
     }
 
     pub fn limits(self: *Device) api.Limits {
@@ -121,6 +127,11 @@ pub const Device = struct {
     }
 
     /// Submit and block (suspend) until every requested read has been copied into memory.
+    /// Suspend until at most `ahead` of the submissions marked by these calls are unfinished.
+    pub fn breathe(_: *Device, ahead: u32) void {
+        js.breathe(ahead);
+    }
+
     pub fn wait(self: *Device) !void {
         _ = self;
         js.submit();

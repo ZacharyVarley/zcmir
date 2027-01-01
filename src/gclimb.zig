@@ -387,7 +387,9 @@ pub fn run(e: *Engine) !climb_mod.Result {
         const rs_c = e.rsCenter(H);
         const mirror = H[0] * H[4] - H[1] * H[3] > 0;
         g.beginGate(r.state, S_DONE);
-        for (0..BATCH) |_| {
+        for (0..BATCH) |it| {
+            // a submission per iteration (gpu.zig PORTION); each starts with a refresh of its own
+            if (it > 0) g.submit();
             g.gateRefresh();
             r.k1("iter_begin", null, &.{r.state.at(1)});
             // (the flags iter_begin reset gate the stages below)

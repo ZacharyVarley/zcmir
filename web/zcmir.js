@@ -89,6 +89,7 @@ function gpuImports(state) {
   let backlog = null;
   let blocking = new Set();
   let drained = null;
+  const marks = [];  // breathe's: promises of the submissions it marked, oldest first
   const mem = () => state.memory.buffer;
   const bytes = (ptr, len) => new Uint8Array(mem(), ptr, len);
   const endPass = () => { if (pass) { pass.end(); pass = null; } };
@@ -116,7 +117,12 @@ function gpuImports(state) {
   // ── operations, issued directly (or replayed from the backlog) ──
   // indirect: [buffer, byte offset] of the workgroup counts (3 × u32) instead of x, y, z
   const doDispatch = (p, x, y, z, entries, indirect) => {
-    if (!p.pipeline) return; // failed to compile: reported through takeError
+    if (!p.pipeline) {
+      // failed to compile: the work it would have done is missing, so every operation that needs
+      // it fails (not only the first, which reported the compiler's message)
+      if (p.error && !state.errors.includes(p.error)) state.errors.push(p.error);
+      return;
+    }
     if (!pass) pass = encoder().beginComputePass();
     pass.setPipeline(p.pipeline);
     pass.setBindGroup(0, device.createBindGroup({ layout: p.layout, entries }));
@@ -248,10 +254,10 @@ function gpuImports(state) {
         w.list.push([h, entryPoint]); // most recent last
         saveWarm(state);
       }
-      const p = { pipeline: null, layout: null, ready: false };
+      const p = { pipeline: null, layout: null, ready: false, error: null };
       p.promise = compile(code, h, entryPoint)
         .then((pl) => { p.pipeline = pl; p.layout = pl.getBindGroupLayout(0); })
-        .catch((e) => state.errors.push(`pipeline ${entryPoint}: ${e.message || e}`))
+        .catch((e) => { p.error = `pipeline ${entryPoint}: ${e.message || e}`; state.errors.push(p.error); })
         .finally(() => {
           p.ready = true;
           if (blocking.delete(p) && backlog && blocking.size === 0) replay();
@@ -301,6 +307,13 @@ function gpuImports(state) {
     submit() {
       if (backlog) defer(doSubmit); else doSubmit();
     },
+    // Suspending import: marks the work submitted so far and waits until at most `ahead` marks are
+    // unfinished (or, while pipelines compile, until the queue moves again). The page runs meanwhile.
+    breathe: new WebAssembly.Suspending(async (ahead) => {
+      if (drained) await drained.promise;
+      marks.push(device.queue.onSubmittedWorkDone());
+      while (marks.length > ahead) await marks.shift();
+    }),
     takeError(ptr, cap) {
       if (!state.errors.length) return 0;
       const b = utf8enc.encode(state.errors.shift()).subarray(0, cap);
@@ -581,6 +594,48 @@ export class Zcmir {
     }));
   }
 
+  /** The union canvas of the pair at H: { ox, oy, ow, oh, Hc } (offset in fixed pixels, size, and the
+   *  pose onto it). */
+  canvas(H, { inverse = false } = {}) {
+    return this._frame((f) => {
+      const cp = f.alloc(88);
+      this._check(this.x.zc_canvas(this.e, f.f64(H), inverse ? 1 : 0, cp), "canvas");
+      const v = new DataView(this.mem, cp, 88);
+      return {
+        ox: v.getInt32(0, true), oy: v.getInt32(4, true), ow: v.getUint32(8, true), oh: v.getUint32(12, true),
+        Hc: Array.from({ length: 9 }, (_, i) => v.getFloat64(16 + i * 8, true)),
+      };
+    });
+  }
+
+  _window(f, { x0 = 0, y0 = 0, w, h, k = 1 }) {
+    const p = f.alloc(20);
+    new Uint32Array(this.mem, p, 5).set([x0, y0, w, h, k]);
+    return p;
+  }
+
+  /**
+   * The overlay at H for display: { moving, fixed }, gray RGBA (Uint8ClampedArray w·h·4, for an
+   * ImageData) of a window of canvas(H): w × h blocks of k × k canvas pixels from (x0, y0), averaged
+   * on the device. Far cheaper than overlay() for large images: only the shown pixels are read back.
+   */
+  overlayView(H, win, { inverse = false } = {}) {
+    return this._serial(() => this._frame(async (f) => {
+      const n = win.w * win.h, p = f.alloc(n * 8);
+      this._check(await this.x.zc_overlay_view(this.e, f.f64(H), inverse ? 1 : 0, this._window(f, win), p, n * 2), "overlay_view");
+      return { moving: new Uint8ClampedArray(this.mem, p, n * 4).slice(), fixed: new Uint8ClampedArray(this.mem, p + n * 4, n * 4).slice() };
+    }));
+  }
+
+  /** A window of a side's preprocessed image for display, as overlayView returns one. */
+  workView(side, win) {
+    return this._serial(() => this._frame(async (f) => {
+      const n = win.w * win.h, p = f.alloc(n * 4);
+      this._check(await this.x.zc_work_view(this.e, side, this._window(f, win), p, n), "work_view");
+      return new Uint8ClampedArray(this.mem, p, n * 4).slice();
+    }));
+  }
+
   /** Exchange-symmetric tile heat at H: { score, dest, src, G } (G×G each). */
   tileHeat(H, { grid = 8, minN = 12 } = {}) {
     return this._serial(() => this._frame(async (f) => {
@@ -682,6 +737,26 @@ export class Zcmir {
       const n = await this.x.zc_matches(this.e, p, cap);
       if (n < 0) this._check(n, "matches");
       return new Uint32Array(this.mem, p, n).slice();
+    }));
+  }
+
+  /**
+   * What to show after detect() or match(), in one GPU round trip: { kps: [moving, fixed]
+   * (Float32Array 4·n: x, y in 1-based pixels, score, scale), matches (Uint32Array: each moving
+   * keypoint's fixed one, 0xffffffff none), agree, of, weak }: how many matches agree with the fit,
+   * of how many keypoints (the image with fewer), and whether that is too few to trust the pose;
+   * inlierPx: the inlier distance in fixed-image pixels (the setting is in the keypoint steps' own,
+   * settings.work_size).
+   */
+  pairData(cap = 65536) {
+    return this._serial(() => this._frame(async (f) => {
+      const a = f.alloc(cap * 16), b = f.alloc(cap * 16), m = f.alloc(cap * 4), o = f.alloc(24);
+      this._check(await this.x.zc_pair_data(this.e, a, b, m, cap, o), "pair_data");
+      const [n1, n2, agree, of, weak] = new Uint32Array(this.mem, o, 5);
+      return {
+        kps: [new Float32Array(this.mem, a, 4 * n1).slice(), new Float32Array(this.mem, b, 4 * n2).slice()],
+        matches: new Uint32Array(this.mem, m, n1).slice(), agree, of, weak: !!weak, inlierPx: new Float32Array(this.mem, o + 20, 1)[0],
+      };
     }));
   }
 

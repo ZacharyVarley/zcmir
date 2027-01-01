@@ -1,6 +1,7 @@
 //! Progress events from long operations (climbs, searches): one JSON object per event.
 //!   {"kind":"log","text":…}
 //!   {"kind":"trail","label":…,"score":…,"fwd":…,"inv":…,"H":[9],"cps":[…]}
+//!   {"kind":"progress","done":…,"total":…}  (parts of a search finished)
 //!   {"kind":"pose","H":[9]}  (the current best pose changed)
 //! In the browser each event goes straight to the page (import env.zc_event) so the UI can update
 //! while the module is suspended on the GPU. Natively events queue until zc_events drains them.
@@ -14,6 +15,8 @@ pub const Sink = struct {
     gpa: std.mem.Allocator,
     queued: std.ArrayList(u8) = .empty,
     scratch: std.ArrayList(u8) = .empty,
+    /// drop events: an operation running another as one of its steps
+    muted: bool = false,
 
     pub fn deinit(self: *Sink) void {
         self.queued.deinit(self.gpa);
@@ -21,6 +24,7 @@ pub const Sink = struct {
     }
 
     fn send(self: *Sink, line: []const u8) void {
+        if (self.muted) return;
         if (is_web) {
             zc_event(line.ptr, line.len);
         } else {

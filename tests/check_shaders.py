@@ -23,6 +23,7 @@ MODULES = {
     "sweep": lambda: read("sweep.wgsl") + "\n" + read("copula.wgsl"),
     "ncc": lambda: read("ncc.wgsl"),
     "ffd": lambda: "alias Texel = f32;\n" + read("ffd.wgsl"),
+    "overlay": lambda: "alias Texel = f32;\n" + read("overlay.wgsl"),
 }
 
 
